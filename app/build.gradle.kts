@@ -14,8 +14,8 @@ android {
         applicationId = "com.voxen.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.0"
+        versionCode = 6
+        versionName = "0.3.1"
         vectorDrawables.useSupportLibrary = true
         // 针对小米 14 等 64 位现代安卓设备仅打包 arm64-v8a，大幅减小含 sherpa-onnx 的 APK 体积
         ndk {

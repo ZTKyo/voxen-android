@@ -13,6 +13,8 @@ object OutputGuard {
 
     private val THINK_BLOCK_REGEX = Regex("""(?is)<think>.*?</think>\s*""")
     private val UNCLOSED_THINK_REGEX = Regex("""(?is)^\s*<think>.*$""")
+    private val TRANSCRIPT_TAG_REGEX = Regex("""(?i)</?transcript>""")
+    private val LEAKED_APP_HEADER_REGEX = Regex("""(?m)^\s*目标应用\s*[:：][^\n]*(?:\n|$)""")
     private val INTERNAL_LABEL_MARKERS = listOf(
         "RAW_TRANSCRIPTION",
         "CUSTOM_VOCABULARY",
@@ -29,7 +31,13 @@ object OutputGuard {
         var text = modelOutput
             .replace(THINK_BLOCK_REGEX, "")
             .replace(UNCLOSED_THINK_REGEX, "")
+            .replace(TRANSCRIPT_TAG_REGEX, "")
             .trim()
+
+        // 兜底清除模型偶发复读的「目标应用：xxx」元信息行（仅当原文确实未说这几个字时）
+        if (!rawTranscript.contains("目标应用")) {
+            text = LEAKED_APP_HEADER_REGEX.replace(text, "").trim()
+        }
 
         // 剥离模型偶发包在外层的单层引号或代码块围栏
         if (text.startsWith("```") && text.endsWith("```") && text.length > 6) {

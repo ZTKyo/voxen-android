@@ -71,7 +71,7 @@ class LlmPostProcessor {
 
         val effectiveModel = config.effectiveModelFor(mode.id)
         val systemMsg = buildSystemPrompt(mode, vocabulary)
-        val userMsg = buildUserPrompt(trimmedRaw, sourceAppLabel)
+        val userMsg = buildUserPrompt(trimmedRaw)
         val maxTokens = computeMaxTokens(trimmedRaw, mode.id)
         // 轻度纠错/忠实转写要求零随机性，杜绝同义词替换；仅需求整理保留用户配置温度
         val temperature = if (mode.id == BuiltInModes.PROMPT_ORGANIZER_ID) config.temperature.toDouble() else 0.0
@@ -174,10 +174,8 @@ class LlmPostProcessor {
         }
     }
 
-    internal fun buildUserPrompt(rawTranscript: String, sourceAppLabel: String): String = buildString {
-        if (sourceAppLabel.isNotBlank()) {
-            append("目标应用：").append(sourceAppLabel).append('\n')
-        }
+    internal fun buildUserPrompt(rawTranscript: String): String = buildString {
+        // 严禁在 user 消息中拼接「目标应用：xxx」等元信息，避免大模型在纠错时将其当成正文复读输出
         append("<transcript>\n")
         append(rawTranscript)
         append("\n</transcript>")

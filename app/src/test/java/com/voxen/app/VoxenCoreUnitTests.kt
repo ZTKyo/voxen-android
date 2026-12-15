@@ -311,6 +311,18 @@ class VoxenCoreUnitTests {
             )
             // 6. 数值被大模型篡改（365.8 → 3650.8）时自动回退原文
             assertTrue(TranscriptRefiner.violatesFacts("大小是365.8兆", "大小是3650.8兆"))
+
+            // 7. 彻底杜绝「目标应用：ChatGPT / Chrome」元信息泄露
+            val userPrompt = LlmPostProcessor().buildUserPrompt("测试一下")
+            assertFalse(userPrompt.contains("目标应用"))
+            assertEquals(
+                "测试一下",
+                OutputGuard.sanitize("目标应用：ChatGPT\n测试一下", "测试一下", BuiltInModes.LIGHT_EDIT_ID, emptyList()),
+            )
+            assertEquals(
+                "测试一下",
+                OutputGuard.sanitize("目标应用：Chrome", "测试一下", BuiltInModes.LIGHT_EDIT_ID, emptyList()),
+            )
         } finally {
             TranscriptRefiner.pinyinSource = prev
         }
