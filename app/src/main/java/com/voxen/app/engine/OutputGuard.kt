@@ -61,6 +61,12 @@ object OutputGuard {
         }
 
         val finalCandidate = text.ifBlank { rawTranscript.trim() }
+        // 数字/否定事实护栏：AI 若改动了数值、数字先后顺序或否定关系，宁可回退识别原文也不改原意
+        if (modeId != BuiltInModes.PROMPT_ORGANIZER_ID &&
+            TranscriptRefiner.violatesFacts(rawTranscript.trim(), finalCandidate)
+        ) {
+            return applyReplacements(rawTranscript.trim(), replacements)
+        }
         return applyReplacements(finalCandidate, replacements)
     }
 

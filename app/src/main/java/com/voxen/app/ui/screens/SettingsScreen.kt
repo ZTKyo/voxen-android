@@ -44,6 +44,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxen.app.core.model.AppSettings
 import com.voxen.app.core.model.AsrProtocol
 import com.voxen.app.core.model.BuiltInModes
+import com.voxen.app.core.model.LocalModelTier
 import com.voxen.app.core.model.ProcessingMode
 import com.voxen.app.core.model.ProviderPresets
 import com.voxen.app.core.model.ReplacementRule
@@ -116,7 +117,7 @@ private fun ApiEnginesTab(
 ) {
     val palette = VoxenPalette.current
     val scope = rememberCoroutineScope()
-    val localState by localSenseVoiceEngine.state.collectAsStateWithLifecycle()
+    val tierStates by localSenseVoiceEngine.tierStates.collectAsStateWithLifecycle()
 
     var asrTesting by remember { mutableStateOf(false) }
     var asrResult by remember { mutableStateOf<ConnectionCheckResult?>(null) }
@@ -156,8 +157,9 @@ private fun ApiEnginesTab(
                                         ),
                                     )
                                 }
-                                if (preset.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && localSenseVoiceEngine.isModelReady()) {
-                                    localSenseVoiceEngine.warmUp(preset.language)
+                                if (preset.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX) {
+                                    val eff = localSenseVoiceEngine.resolveEffectiveTier(settings.asr.localModelTier)
+                                    if (eff != null) localSenseVoiceEngine.warmUp(eff, preset.language)
                                 }
                             }
                         }
@@ -215,15 +217,25 @@ private fun ApiEnginesTab(
         when (settings.asr.protocol) {
             AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
                 LocalSenseVoicePanel(
-                    state = localState,
+                    selectedTier = settings.asr.localModelTier,
+                    tierStates = tierStates,
                     language = settings.asr.language,
+                    onSelectTier = { tier ->
+                        asrResult = null
+                        scope.launch {
+                            settingsRepository.update { it.copy(asr = it.asr.copy(localModelTier = tier)) }
+                            if (localSenseVoiceEngine.isModelReady(tier)) {
+                                localSenseVoiceEngine.warmUp(tier, settings.asr.language)
+                            }
+                        }
+                    },
                     onLanguageChange = { lang ->
                         scope.launch {
                             settingsRepository.update { it.copy(asr = it.asr.copy(language = lang)) }
                         }
                     },
-                    onDownload = { localSenseVoiceEngine.startDownloadInBackground() },
-                    onDelete = { scope.launch { localSenseVoiceEngine.deleteModel() } },
+                    onDownload = { tier -> localSenseVoiceEngine.startDownloadInBackground(tier) },
+                    onDelete = { tier -> scope.launch { localSenseVoiceEngine.deleteModel(tier) } },
                 )
             }
 
@@ -490,8 +502,8 @@ private fun ApiEnginesTab(
         Text("速度调优建议", style = MaterialTheme.typography.labelLarge, color = palette.inkPrimary)
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "• 最快永久 0 元组合：语音识别选「本机离线 · SenseVoice」（一键下载 ~228MB 后停说 ~150ms 出字，无视 VPN）+ 轻度纠错选短句直出或智谱免费 glm-4-flash。\n" +
-                "• 云端真流式天花板：选「火山豆包流式 ASR 2.0」开启顺滑，轻度纠错零二次等待；长口述「需求整理」交给 DeepSeek。",
+            text = "• 最快永久 0 元组合：语音识别选「本机离线」→ 下载「X-ASR 真流式（约 128MB）」实现逐字丝滑流式上屏，中英混说、自然大小写与中文术语全面升级，且完全无视 VPN！\n" +
+                "• 专业词加速：把你常用的行业术语（如 硅基流动、消泡剂、DeepSeek）填进「模式词典 → 专业术语词典」，本地微秒级拼音同音自动吸附，零延迟纠偏。",
             style = MaterialTheme.typography.bodySmall,
             color = palette.inkSecondary,
         )
@@ -500,13 +512,18 @@ private fun ApiEnginesTab(
 
 @Composable
 private fun LocalSenseVoicePanel(
-    state: LocalModelState,
+    selectedTier: LocalModelTier,
+    tierStates: Map<LocalModelTier, LocalModelState>,
     language: String,
+    onSelectTier: (LocalModelTier) -> Unit,
     onLanguageChange: (String) -> Unit,
-    onDownload: () -> Unit,
-    onDelete: () -> Unit,
+    onDownload: (LocalModelTier) -> Unit,
+    onDelete: (LocalModelTier) -> Unit,
 ) {
     val palette = VoxenPalette.current
+    val state = tierStates[selectedTier] ?: LocalModelState.NotDownloaded
+    val otherReady = LocalModelTier.entries.firstOrNull { it != selectedTier && tierStates[it] is LocalModelState.Ready }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -516,29 +533,71 @@ private fun LocalSenseVoicePanel(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = "SenseVoiceSmall INT8（中/英/粤/日/韩 · 约 228MB）",
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.inkPrimary,
-        )
+        Text("选择本地模型档位", style = MaterialTheme.typography.labelMedium, color = palette.inkSecondary)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LocalModelTier.entries.forEach { tier ->
+                val chosen = tier == selectedTier
+                val tState = tierStates[tier] ?: LocalModelState.NotDownloaded
+                val statusLabel = when (tState) {
+                    is LocalModelState.Ready -> "已就绪"
+                    is LocalModelState.Downloading -> "${(tState.progress * 100f).toInt()}%"
+                    else -> tier.sizeLabel
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (chosen) palette.surface else palette.surfaceSubtle.copy(alpha = 0.55f))
+                        .border(
+                            width = if (chosen) 1.dp else 0.5.dp,
+                            color = if (chosen) palette.inkPrimary else palette.hairline,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .clickable { onSelectTier(tier) }
+                        .padding(11.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = tier.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.inkPrimary,
+                        )
+                        Text(
+                            text = "${tier.badge} · $statusLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (tState is LocalModelState.Ready) palette.successGreen else palette.inkSecondary,
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(tier.summary, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
+                }
+            }
+        }
+
         when (state) {
             LocalModelState.NotDownloaded -> {
-                Text(
-                    text = "首次使用需从国内高速镜像下载离线权重到本机，此后彻底离线毫秒级识别，0 排队、0 流量、永久免费。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
+                if (otherReady != null) {
+                    Text(
+                        text = "当前已就绪「${otherReady.title}」可继续正常使用；推荐一键下载「${selectedTier.title}」获得逐字真流式与更高准确率。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
                 VoxenPrimaryPillButton(
-                    text = "一键下载本地离线模型",
-                    onClick = onDownload,
+                    text = "一键下载 ${selectedTier.title.substringBefore("（")}（${selectedTier.sizeLabel}）",
+                    onClick = { onDownload(selectedTier) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
             is LocalModelState.Downloading -> {
                 val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
                 Text(
-                    text = "正在下载 ${state.currentFile} · $pct%（${"%.1f".format(Locale.US, state.downloadedMb)} / ${"%.1f".format(Locale.US, state.totalMb)} MB）",
+                    text = "${state.currentFile} · $pct%（${"%.1f".format(Locale.US, state.downloadedMb)} / ${"%.1f".format(Locale.US, state.totalMb)} MB）",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkPrimary,
                 )
@@ -554,30 +613,32 @@ private fun LocalSenseVoicePanel(
             }
             is LocalModelState.Ready -> {
                 Text(
-                    text = "离线模型已就绪（占用 ${"%.1f".format(Locale.US, state.totalMb)} MB${if (state.warmedUp) " · 已热加载" else ""}）",
+                    text = "已就绪（占用 ${"%.1f".format(Locale.US, state.totalMb)} MB${if (state.warmedUp) " · 已热加载" else ""}）",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.successGreen,
                     fontWeight = FontWeight.Medium,
                 )
-                val langs = listOf("auto" to "中英自动", "zh" to "中文优先", "en" to "英文")
-                val curIdx = langs.indexOfFirst { it.first == language }.coerceAtLeast(0)
-                VoxenSegmentedBar(
-                    items = langs.map { it.second },
-                    selectedIndex = curIdx,
-                    onSelect = { idx -> onLanguageChange(langs[idx].first) },
-                )
+                if (selectedTier == LocalModelTier.SENSEVOICE_INT8) {
+                    val langs = listOf("auto" to "中英自动", "zh" to "中文优先", "en" to "英文")
+                    val curIdx = langs.indexOfFirst { it.first == language }.coerceAtLeast(0)
+                    VoxenSegmentedBar(
+                        items = langs.map { it.second },
+                        selectedIndex = curIdx,
+                        onSelect = { idx -> onLanguageChange(langs[idx].first) },
+                    )
+                }
                 VoxenSecondaryPillButton(
-                    text = "删除本地模型释放空间",
+                    text = "删除此档模型释放空间",
                     textColor = palette.dangerRed,
-                    onClick = onDelete,
+                    onClick = { onDelete(selectedTier) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
             is LocalModelState.Error -> {
                 Text(text = state.message, style = MaterialTheme.typography.bodySmall, color = palette.dangerRed)
                 VoxenPrimaryPillButton(
-                    text = "重新下载离线模型",
-                    onClick = onDownload,
+                    text = "重新下载 ${selectedTier.title.substringBefore("（")}",
+                    onClick = { onDownload(selectedTier) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

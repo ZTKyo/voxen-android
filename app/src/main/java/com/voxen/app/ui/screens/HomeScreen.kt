@@ -82,7 +82,10 @@ fun HomeScreen(
     val context = LocalContext.current
     val palette = VoxenPalette.current
     val scope = rememberCoroutineScope()
-    val localState by localSenseVoiceEngine.state.collectAsStateWithLifecycle()
+    val tierStates by localSenseVoiceEngine.tierStates.collectAsStateWithLifecycle()
+    val effectiveLocalTier = remember(tierStates, settings.asr.localModelTier) {
+        localSenseVoiceEngine.resolveEffectiveTier(settings.asr.localModelTier)
+    }
 
     var testBoxText by remember { mutableStateOf("") }
 
@@ -218,8 +221,13 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     val asrLine = when (settings.asr.protocol) {
-                        AsrProtocol.LOCAL_SENSEVOICE_ONNX ->
-                            "识别 · 本机离线 SenseVoice（${if (localState is LocalModelState.Ready) "已就绪" else "待下载"}）"
+                        AsrProtocol.LOCAL_SENSEVOICE_ONNX -> when (effectiveLocalTier) {
+                            com.voxen.app.core.model.LocalModelTier.X_ASR_STREAMING_480MS ->
+                                "识别 · 本机 X-ASR 真流式（已就绪）"
+                            com.voxen.app.core.model.LocalModelTier.SENSEVOICE_INT8 ->
+                                "识别 · 本机 SenseVoice（已就绪 · 可升级 X-ASR）"
+                            null -> "识别 · 本机离线模型（待下载）"
+                        }
                         else -> "识别 · ${settings.asr.model.ifBlank { "未配置" }}（${settings.asr.protocol.badge}）"
                     }
                     Text(
@@ -249,12 +257,12 @@ fun HomeScreen(
         }
 
         // 就绪体检卡
-        val localMissing = settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && localState !is LocalModelState.Ready
+        val localMissing = settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && effectiveLocalTier == null
         val missingChecklist = buildList {
             if (!health.microphoneGranted) add(CheckItem("麦克风权限未授予", "授权") { micLauncher.launch(Manifest.permission.RECORD_AUDIO) })
             if (!health.overlayGranted) add(CheckItem("悬浮窗权限未开启", "去开启") { HyperOsPermissionHelper.openOverlaySettings(context) })
             if (!health.accessibilityEnabled) add(CheckItem("无障碍服务未连接（无法自动感知输入框）", "去开启") { HyperOsPermissionHelper.openAccessibilitySettings(context) })
-            if (localMissing) add(CheckItem("本机离线 SenseVoice 模型尚未下载", "去下载") { onNavigateToSettings() })
+            if (localMissing) add(CheckItem("本机离线语音模型尚未下载", "去下载") { onNavigateToSettings() })
             if (!localMissing && !settings.asr.isConfigured) add(CheckItem("尚未配置语音识别 API", "去配置") { onNavigateToSettings() })
         }
 

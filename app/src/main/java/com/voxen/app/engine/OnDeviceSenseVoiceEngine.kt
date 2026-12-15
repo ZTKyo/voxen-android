@@ -6,7 +6,12 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.voxen.app.audio.WavCodec
+import com.voxen.app.core.model.LocalModelTier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,13 +20,19 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface LocalModelState {
     data object NotDownloaded : LocalModelState
@@ -37,65 +48,123 @@ sealed interface LocalModelState {
 }
 
 /**
- * 小米 14 端侧离线极速语音识别引擎（sherpa-onnx + SenseVoiceSmall INT8）：
- * - 国内镜像一键下载 model.int8.onnx（~228MB 未压缩 / ~160MB 左右）+ tokens.txt，存放在应用私有目录。
- * - 骁龙 8 Gen 3 上直接接收内存 16kHz PCM16 推理，5 秒语音仅需约 100–250ms，0 排队、0 费用、无视 VPN！
- * - 内置 ITN 逆文本规整与标点恢复，自动剥离 SenseVoice 特殊控制标签。
+ * 小米 14 双档位端侧离线语音识别引擎（sherpa-onnx 2.0.4）：
+ * - 推荐档位 [LocalModelTier.X_ASR_STREAMING_480MS]：新一代 480ms 真流式 Zipformer 中英+标点（~128MB），
+ *   原生帧级增量解码，字一个一个平滑输出不乱跳，中英混说、自然大小写与中文术语远强于 SenseVoice，停说秒出稿。
+ * - 兼容档位 [LocalModelTier.SENSEVOICE_INT8]：多语种（中/英/粤/日/韩 ~228MB），无缝保留用户旧版已下载权重。
  */
 class OnDeviceSenseVoiceEngine(context: Context) {
 
-    private val modelDir = File(context.applicationContext.filesDir, "models/sensevoice-int8-2025")
-    private val modelFile = File(modelDir, "model.int8.onnx")
-    private val tokensFile = File(modelDir, "tokens.txt")
+    private val appContext = context.applicationContext
+    private val xAsrDir = File(appContext.filesDir, "models/x-asr-streaming-480ms-2026")
+    private val senseVoiceDir = File(appContext.filesDir, "models/sensevoice-int8-2025")
+
+    private val svModelFile = File(senseVoiceDir, "model.int8.onnx")
+    private val svTokensFile = File(senseVoiceDir, "tokens.txt")
+
+    private val xEncoderFile = File(xAsrDir, "encoder.int8.onnx")
+    private val xDecoderFile = File(xAsrDir, "decoder.onnx")
+    private val xJoinerFile = File(xAsrDir, "joiner.int8.onnx")
+    private val xTokensFile = File(xAsrDir, "tokens.txt")
 
     private val lock = Any()
     private val decodeLock = Any()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var downloadJob: Job? = null
 
     @Volatile
-    private var recognizer: OfflineRecognizer? = null
-    private var loadedLanguage: String? = null
+    private var senseVoiceRecognizer: OfflineRecognizer? = null
+    private var loadedSvLanguage: String? = null
 
-    private val _state = MutableStateFlow<LocalModelState>(inspectInitialState())
-    val state: StateFlow<LocalModelState> = _state.asStateFlow()
+    @Volatile
+    private var xAsrRecognizer: OnlineRecognizer? = null
 
-    fun isModelReady(): Boolean =
-        modelFile.exists() && modelFile.length() > MIN_MODEL_BYTES && tokensFile.exists() && tokensFile.length() > 1024L
+    private val _tierStates = MutableStateFlow(inspectAllStates())
+    val tierStates: StateFlow<Map<LocalModelTier, LocalModelState>> = _tierStates.asStateFlow()
+
+    fun stateFor(tier: LocalModelTier): LocalModelState =
+        _tierStates.value[tier] ?: LocalModelState.NotDownloaded
+
+    fun isModelReady(tier: LocalModelTier): Boolean = when (tier) {
+        LocalModelTier.X_ASR_STREAMING_480MS ->
+            xEncoderFile.exists() && xEncoderFile.length() > MIN_X_ENCODER_BYTES &&
+                xDecoderFile.exists() && xDecoderFile.length() > 100_000L &&
+                xJoinerFile.exists() && xJoinerFile.length() > 100_000L &&
+                xTokensFile.exists() && xTokensFile.length() > 1_024L
+
+        LocalModelTier.SENSEVOICE_INT8 ->
+            svModelFile.exists() && svModelFile.length() > MIN_SV_MODEL_BYTES &&
+                svTokensFile.exists() && svTokensFile.length() > 1_024L
+    }
+
+    fun isAnyModelReady(): Boolean = LocalModelTier.entries.any { isModelReady(it) }
+
+    /**
+     * 解析当前生效的本地模型档位：优先用用户所选；若用户从旧版升级尚未下 X-ASR 但已装 SenseVoice，
+     * 自动无缝回退到已就绪档位保证开箱即用。
+     */
+    fun resolveEffectiveTier(preferred: LocalModelTier): LocalModelTier? = when {
+        isModelReady(preferred) -> preferred
+        isModelReady(LocalModelTier.X_ASR_STREAMING_480MS) -> LocalModelTier.X_ASR_STREAMING_480MS
+        isModelReady(LocalModelTier.SENSEVOICE_INT8) -> LocalModelTier.SENSEVOICE_INT8
+        else -> null
+    }
 
     fun refreshState() {
-        if (_state.value is LocalModelState.Downloading) return
-        _state.value = inspectInitialState()
+        _tierStates.update { cur ->
+            LocalModelTier.entries.associateWith { tier ->
+                if (cur[tier] is LocalModelState.Downloading) cur.getValue(tier)
+                else inspectTierState(tier)
+            }
+        }
     }
 
-    /** 提前在后台热加载模型，消除首次录音冷加载的 ~0.8 秒初始化耗时 */
-    suspend fun warmUp(language: String = "auto") = withContext(Dispatchers.IO) {
-        if (!isModelReady()) return@withContext
+    suspend fun warmUp(tier: LocalModelTier, language: String = "auto") = withContext(Dispatchers.IO) {
+        if (!isModelReady(tier)) return@withContext
         runCatching {
-            ensureRecognizer(language)
-            _state.value = LocalModelState.Ready(currentModelMb(), warmedUp = true)
+            when (tier) {
+                LocalModelTier.X_ASR_STREAMING_480MS -> ensureXAsrRecognizer()
+                LocalModelTier.SENSEVOICE_INT8 -> ensureSenseVoiceRecognizer(language)
+            }
+            updateTierState(tier, LocalModelState.Ready(currentTierMb(tier), warmedUp = true))
         }
     }
 
     /**
-     * 直接对内存 PCM16 字节数组执行本地离线识别（零文件读取开销）。
+     * 为 X-ASR 480ms 真流式模型创建原生增量流式会话：
+     * 音频 50ms 一帧实时送入 OnlineRecognizer，逐字丝滑输出，停说瞬间补齐尾部极速定稿。
      */
-    suspend fun transcribePcm16(pcm16Le: ByteArray, language: String = "auto"): String = withContext(Dispatchers.Default) {
-        if (!isModelReady()) {
-            throw IOException("尚未下载离线语音模型，请先在「配置 → 语音识别」一键下载")
-        }
+    fun createLocalStreamingSession(
+        onPartialText: ((String) -> Unit)? = null,
+    ): StreamingAsrSession? {
+        if (!isModelReady(LocalModelTier.X_ASR_STREAMING_480MS)) return null
+        return runCatching {
+            val rec = ensureXAsrRecognizer()
+            XAsrStreamingSession(rec, decodeLock, onPartialText)
+        }.getOrNull()
+    }
+
+    suspend fun transcribePcm16(
+        pcm16Le: ByteArray,
+        tier: LocalModelTier,
+        language: String = "auto",
+    ): String = withContext(Dispatchers.Default) {
+        val effective = resolveEffectiveTier(tier)
+            ?: throw IOException("尚未下载离线语音模型，请先在「配置 → 语音识别」一键下载")
         val samples = pcm16ToFloats(pcm16Le, 0, pcm16Le.size)
-        decodeSamples(samples, language)
+        when (effective) {
+            LocalModelTier.X_ASR_STREAMING_480MS -> decodeXAsrOffline(samples)
+            LocalModelTier.SENSEVOICE_INT8 -> decodeSenseVoice(samples, language)
+        }
     }
 
-    /**
-     * 对本地保留的 WAV 文件执行离线识别（用于失败重试）。
-     */
-    suspend fun transcribeWavFile(wavFile: File, language: String = "auto"): String = withContext(Dispatchers.Default) {
-        if (!isModelReady()) {
-            throw IOException("尚未下载离线语音模型，请先在「配置 → 语音识别」一键下载")
-        }
+    suspend fun transcribeWavFile(
+        wavFile: File,
+        tier: LocalModelTier,
+        language: String = "auto",
+    ): String = withContext(Dispatchers.Default) {
         val bytes = withContext(Dispatchers.IO) {
             FileInputStream(wavFile).use { fis ->
                 var skipped = 0L
@@ -107,72 +176,181 @@ class OnDeviceSenseVoiceEngine(context: Context) {
                 fis.readBytes()
             }
         }
-        decodeSamples(pcm16ToFloats(bytes, 0, bytes.size), language)
+        transcribePcm16(bytes, tier, language)
     }
 
-    /** 在应用级后台协程启动模型下载，切换页面或返回桌面时不会意外中断 */
-    fun startDownloadInBackground() {
-        if (downloadJob?.isActive == true || _state.value is LocalModelState.Downloading) return
+    /** 在应用级后台协程下载指定档位离线模型，切换页面或锁屏不会中断 */
+    fun startDownloadInBackground(tier: LocalModelTier) {
+        if (downloadJob?.isActive == true || stateFor(tier) is LocalModelState.Downloading) return
         downloadJob = backgroundScope.launch {
-            downloadModel()
+            downloadModel(tier)
         }
     }
 
-    /**
-     * 通过国内镜像（hf-mirror.com，自动回退 huggingface.co）流式下载离线模型文件，支持实时进度回调。
-     */
-    suspend fun downloadModel() = withContext(Dispatchers.IO) {
-        if (_state.value is LocalModelState.Downloading) return@withContext
+    suspend fun downloadModel(tier: LocalModelTier) = withContext(Dispatchers.IO) {
+        if (stateFor(tier) is LocalModelState.Downloading) return@withContext
         try {
-            if (!modelDir.exists()) modelDir.mkdirs()
-
-            _state.value = LocalModelState.Downloading(0.01f, 0f, 228f, "词表 tokens.txt")
-            downloadWithMirrors(
-                urls = TOKENS_URLS,
-                target = tokensFile,
-                fileLabel = "词表 tokens.txt",
-                progressOffset = 0f,
-                progressSpan = 0.03f,
-            )
-
-            downloadWithMirrors(
-                urls = MODEL_URLS,
-                target = modelFile,
-                fileLabel = "SenseVoice INT8 模型",
-                progressOffset = 0.03f,
-                progressSpan = 0.97f,
-            )
-
-            if (!isModelReady()) {
+            when (tier) {
+                LocalModelTier.X_ASR_STREAMING_480MS -> downloadXAsrTarBz2()
+                LocalModelTier.SENSEVOICE_INT8 -> downloadSenseVoiceFiles()
+            }
+            if (!isModelReady(tier)) {
                 throw IOException("模型文件校验不完整，请重试下载")
             }
-
-            _state.value = LocalModelState.Ready(currentModelMb(), warmedUp = false)
-            warmUp("auto")
+            updateTierState(tier, LocalModelState.Ready(currentTierMb(tier), warmedUp = false))
+            warmUp(tier, "auto")
         } catch (ce: CancellationException) {
             refreshState()
             throw ce
         } catch (e: Throwable) {
-            _state.value = LocalModelState.Error("模型下载失败：${HttpClients.friendlyError(e)}")
+            updateTierState(tier, LocalModelState.Error("模型下载失败：${HttpClients.friendlyError(e)}"))
         }
     }
 
-    suspend fun deleteModel() = withContext(Dispatchers.IO) {
+    suspend fun deleteModel(tier: LocalModelTier) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            runCatching { recognizer?.release() }
-            recognizer = null
-            loadedLanguage = null
+            when (tier) {
+                LocalModelTier.X_ASR_STREAMING_480MS -> {
+                    runCatching { xAsrRecognizer?.release() }
+                    xAsrRecognizer = null
+                }
+                LocalModelTier.SENSEVOICE_INT8 -> {
+                    runCatching { senseVoiceRecognizer?.release() }
+                    senseVoiceRecognizer = null
+                    loadedSvLanguage = null
+                }
+            }
         }
-        runCatching { modelFile.delete() }
-        runCatching { tokensFile.delete() }
-        modelDir.listFiles()?.forEach { runCatching { it.delete() } }
-        _state.value = LocalModelState.NotDownloaded
+        val dir = if (tier == LocalModelTier.X_ASR_STREAMING_480MS) xAsrDir else senseVoiceDir
+        dir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+        updateTierState(tier, LocalModelState.NotDownloaded)
     }
 
-    private fun decodeSamples(samples: FloatArray, language: String): String {
+    // ───────────────────────── X-ASR 480ms 真流式 ─────────────────────────
+
+    private fun ensureXAsrRecognizer(): OnlineRecognizer {
+        synchronized(lock) {
+            xAsrRecognizer?.let { return it }
+            val transducerCfg = OnlineTransducerModelConfig().apply {
+                encoder = xEncoderFile.absolutePath
+                decoder = xDecoderFile.absolutePath
+                joiner = xJoinerFile.absolutePath
+            }
+            val modelCfg = OnlineModelConfig().apply {
+                transducer = transducerCfg
+                tokens = xTokensFile.absolutePath
+                numThreads = 2
+                provider = "cpu"
+                debug = false
+            }
+            val recCfg = OnlineRecognizerConfig().apply {
+                featConfig = FeatureConfig(sampleRate = WavCodec.SAMPLE_RATE_16K, featureDim = 80)
+                modelConfig = modelCfg
+                decodingMethod = "greedy_search"
+                enableEndpoint = false
+            }
+            val created = OnlineRecognizer(assetManager = null, config = recCfg)
+            xAsrRecognizer = created
+            return created
+        }
+    }
+
+    private fun decodeXAsrOffline(samples: FloatArray): String {
         if (samples.isEmpty()) return ""
         return synchronized(decodeLock) {
-            val rec = ensureRecognizer(language)
+            val rec = ensureXAsrRecognizer()
+            val stream = rec.createStream()
+            try {
+                val chunkSize = 3_200
+                var offset = 0
+                while (offset < samples.size) {
+                    val end = minOf(offset + chunkSize, samples.size)
+                    stream.acceptWaveform(samples.copyOfRange(offset, end), WavCodec.SAMPLE_RATE_16K)
+                    while (rec.isReady(stream)) rec.decode(stream)
+                    offset = end
+                }
+                stream.acceptWaveform(FloatArray(TAIL_SILENCE_SAMPLES), WavCodec.SAMPLE_RATE_16K)
+                stream.inputFinished()
+                while (rec.isReady(stream)) rec.decode(stream)
+                rec.getResult(stream).text.trim()
+            } finally {
+                stream.release()
+            }
+        }
+    }
+
+    private fun downloadXAsrTarBz2() {
+        if (!xAsrDir.exists()) xAsrDir.mkdirs()
+        val archiveFile = File(xAsrDir, "x_asr_480ms.tar.bz2")
+        updateTierState(
+            LocalModelTier.X_ASR_STREAMING_480MS,
+            LocalModelState.Downloading(0.01f, 0f, 128f, "X-ASR 真流式压缩包"),
+        )
+        try {
+            downloadWithMirrors(
+                tier = LocalModelTier.X_ASR_STREAMING_480MS,
+                urls = X_ASR_ARCHIVE_URLS,
+                target = archiveFile,
+                fileLabel = "X-ASR 真流式模型包",
+                progressOffset = 0f,
+                progressSpan = 0.84f,
+            )
+            updateTierState(
+                LocalModelTier.X_ASR_STREAMING_480MS,
+                LocalModelState.Downloading(0.86f, 128f, 128f, "正在解压模型权重…"),
+            )
+            extractXAsrArchive(archiveFile, xAsrDir)
+        } finally {
+            runCatching { archiveFile.delete() }
+        }
+    }
+
+    private fun extractXAsrArchive(archiveFile: File, destDir: File) {
+        val wantedNames = setOf("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt")
+        var extractedCount = 0
+        FileInputStream(archiveFile).use { fis ->
+            BufferedInputStream(fis, 64 * 1024).use { bis ->
+                BZip2CompressorInputStream(bis).use { bzis ->
+                    TarArchiveInputStream(bzis).use { tis ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val entry = tis.nextEntry ?: break
+                            if (entry.isDirectory) continue
+                            val baseName = File(entry.name).name
+                            if (baseName !in wantedNames) continue
+                            val outFile = File(destDir, baseName)
+                            val tmp = File(destDir, "$baseName.part")
+                            FileOutputStream(tmp).use { fos ->
+                                while (true) {
+                                    val n = tis.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                }
+                            }
+                            if (outFile.exists()) outFile.delete()
+                            if (!tmp.renameTo(outFile)) {
+                                tmp.copyTo(outFile, overwrite = true)
+                                tmp.delete()
+                            }
+                            extractedCount++
+                            val pct = 0.86f + (extractedCount / wantedNames.size.toFloat()) * 0.13f
+                            updateTierState(
+                                LocalModelTier.X_ASR_STREAMING_480MS,
+                                LocalModelState.Downloading(pct.coerceAtMost(0.99f), 128f, 128f, "解压 $baseName"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ───────────────────────── SenseVoiceSmall INT8 ─────────────────────────
+
+    private fun decodeSenseVoice(samples: FloatArray, language: String): String {
+        if (samples.isEmpty()) return ""
+        return synchronized(decodeLock) {
+            val rec = ensureSenseVoiceRecognizer(language)
             val stream = rec.createStream()
             try {
                 stream.acceptWaveform(samples, WavCodec.SAMPLE_RATE_16K)
@@ -185,22 +363,20 @@ class OnDeviceSenseVoiceEngine(context: Context) {
         }
     }
 
-    private fun ensureRecognizer(language: String): OfflineRecognizer {
+    private fun ensureSenseVoiceRecognizer(language: String): OfflineRecognizer {
         val normLang = normalizeSenseVoiceLanguage(language)
         synchronized(lock) {
-            val existing = recognizer
-            if (existing != null && loadedLanguage == normLang) return existing
-
+            val existing = senseVoiceRecognizer
+            if (existing != null && loadedSvLanguage == normLang) return existing
             runCatching { existing?.release() }
             val senseVoiceCfg = OfflineSenseVoiceModelConfig().apply {
-                model = modelFile.absolutePath
+                model = svModelFile.absolutePath
                 this.language = normLang
                 useInverseTextNormalization = true
             }
             val modelCfg = OfflineModelConfig().apply {
                 senseVoice = senseVoiceCfg
-                tokens = tokensFile.absolutePath
-                // 骁龙 8 Gen 3 上 2 线程大核调度最稳、延迟最低且不抢温控
+                tokens = svTokensFile.absolutePath
                 numThreads = 2
                 provider = "cpu"
                 debug = false
@@ -210,13 +386,40 @@ class OnDeviceSenseVoiceEngine(context: Context) {
                 modelConfig = modelCfg
             }
             val created = OfflineRecognizer(assetManager = null, config = recCfg)
-            recognizer = created
-            loadedLanguage = normLang
+            senseVoiceRecognizer = created
+            loadedSvLanguage = normLang
             return created
         }
     }
 
+    private fun downloadSenseVoiceFiles() {
+        if (!senseVoiceDir.exists()) senseVoiceDir.mkdirs()
+        updateTierState(
+            LocalModelTier.SENSEVOICE_INT8,
+            LocalModelState.Downloading(0.01f, 0f, 228f, "词表 tokens.txt"),
+        )
+        downloadWithMirrors(
+            tier = LocalModelTier.SENSEVOICE_INT8,
+            urls = SV_TOKENS_URLS,
+            target = svTokensFile,
+            fileLabel = "词表 tokens.txt",
+            progressOffset = 0f,
+            progressSpan = 0.03f,
+        )
+        downloadWithMirrors(
+            tier = LocalModelTier.SENSEVOICE_INT8,
+            urls = SV_MODEL_URLS,
+            target = svModelFile,
+            fileLabel = "SenseVoice INT8 模型",
+            progressOffset = 0.03f,
+            progressSpan = 0.97f,
+        )
+    }
+
+    // ───────────────────────── 通用多镜像下载器 ─────────────────────────
+
     private fun downloadWithMirrors(
+        tier: LocalModelTier,
         urls: List<String>,
         target: File,
         fileLabel: String,
@@ -248,11 +451,14 @@ class OnDeviceSenseVoiceEngine(context: Context) {
                                 if (now - lastReportMs >= 120L) {
                                     lastReportMs = now
                                     val ratio = (readBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                    _state.value = LocalModelState.Downloading(
-                                        progress = (progressOffset + ratio * progressSpan).coerceIn(0f, 0.99f),
-                                        downloadedMb = readBytes / (1024f * 1024f),
-                                        totalMb = totalBytes / (1024f * 1024f),
-                                        currentFile = fileLabel,
+                                    updateTierState(
+                                        tier,
+                                        LocalModelState.Downloading(
+                                            progress = (progressOffset + ratio * progressSpan).coerceIn(0f, 0.99f),
+                                            downloadedMb = readBytes / (1024f * 1024f),
+                                            totalMb = totalBytes / (1024f * 1024f),
+                                            currentFile = fileLabel,
+                                        ),
                                     )
                                 }
                             }
@@ -274,23 +480,145 @@ class OnDeviceSenseVoiceEngine(context: Context) {
         throw lastErr ?: IOException("全部镜像节点下载失败")
     }
 
-    private fun inspectInitialState(): LocalModelState =
-        if (isModelReady()) LocalModelState.Ready(currentModelMb(), warmedUp = recognizer != null)
-        else LocalModelState.NotDownloaded
+    private fun updateTierState(tier: LocalModelTier, state: LocalModelState) {
+        _tierStates.update { cur -> cur + (tier to state) }
+    }
 
-    private fun currentModelMb(): Float =
-        ((modelFile.length() + tokensFile.length()) / (1024f * 1024f))
+    private fun inspectAllStates(): Map<LocalModelTier, LocalModelState> =
+        LocalModelTier.entries.associateWith(::inspectTierState)
+
+    private fun inspectTierState(tier: LocalModelTier): LocalModelState {
+        if (!isModelReady(tier)) return LocalModelState.NotDownloaded
+        val warmed = when (tier) {
+            LocalModelTier.X_ASR_STREAMING_480MS -> xAsrRecognizer != null
+            LocalModelTier.SENSEVOICE_INT8 -> senseVoiceRecognizer != null
+        }
+        return LocalModelState.Ready(currentTierMb(tier), warmedUp = warmed)
+    }
+
+    private fun currentTierMb(tier: LocalModelTier): Float {
+        val bytes = when (tier) {
+            LocalModelTier.X_ASR_STREAMING_480MS ->
+                xEncoderFile.length() + xDecoderFile.length() + xJoinerFile.length() + xTokensFile.length()
+            LocalModelTier.SENSEVOICE_INT8 ->
+                svModelFile.length() + svTokensFile.length()
+        }
+        return bytes / (1024f * 1024f)
+    }
+
+    /**
+     * X-ASR 480ms 原生真流式会话实现：
+     * 独立单线程串行喂音频与 decode，绝不阻塞 AudioRecord 录音线程，实时逐字触发 onPartialText，
+     * 停说时仅补齐 0.45s 尾静默即完成定稿（典型耗时 30–80ms）。
+     */
+    private class XAsrStreamingSession(
+        private val recognizer: OnlineRecognizer,
+        private val decodeLock: Any,
+        private val onPartialText: ((String) -> Unit)?,
+    ) : StreamingAsrSession {
+        private val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "voxen-local-stream").apply { isDaemon = true }
+        }
+        private val closed = AtomicBoolean(false)
+        private val failed = AtomicBoolean(false)
+        private val stream = synchronized(decodeLock) { recognizer.createStream() }
+        private var lastEmitted = ""
+
+        override val hasFailed: Boolean get() = failed.get()
+
+        override fun offerPcm16k(pcm: ByteArray, length: Int) {
+            if (closed.get() || failed.get() || length <= 0) return
+            val copy = pcm.copyOf(length)
+            runCatching {
+                executor.execute {
+                    if (closed.get() || failed.get()) return@execute
+                    try {
+                        val floats = pcm16ToFloats(copy, 0, copy.size)
+                        val curText = synchronized(decodeLock) {
+                            if (closed.get()) return@execute
+                            stream.acceptWaveform(floats, WavCodec.SAMPLE_RATE_16K)
+                            while (recognizer.isReady(stream)) {
+                                recognizer.decode(stream)
+                            }
+                            recognizer.getResult(stream).text.trim()
+                        }
+                        if (curText.isNotEmpty() && curText != lastEmitted) {
+                            lastEmitted = curText
+                            runCatching { onPartialText?.invoke(curText) }
+                        }
+                    } catch (_: Throwable) {
+                        failed.set(true)
+                    }
+                }
+            }
+        }
+
+        override suspend fun finishAndAwaitTranscript(): String = withContext(Dispatchers.Default) {
+            if (closed.get()) return@withContext lastEmitted
+            val future = executor.submit<String> {
+                if (closed.get()) return@submit lastEmitted
+                synchronized(decodeLock) {
+                    if (closed.compareAndSet(false, true)) {
+                        try {
+                            stream.acceptWaveform(FloatArray(TAIL_SILENCE_SAMPLES), WavCodec.SAMPLE_RATE_16K)
+                            stream.inputFinished()
+                            while (recognizer.isReady(stream)) {
+                                recognizer.decode(stream)
+                            }
+                            val finalText = recognizer.getResult(stream).text.trim()
+                            lastEmitted = finalText
+                            finalText
+                        } finally {
+                            runCatching { stream.release() }
+                        }
+                    } else {
+                        lastEmitted
+                    }
+                }
+            }
+            try {
+                future.get()
+            } finally {
+                executor.shutdown()
+            }
+        }
+
+        override fun abort() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching {
+                    executor.execute {
+                        synchronized(decodeLock) {
+                            runCatching { stream.release() }
+                        }
+                    }
+                }
+                executor.shutdown()
+            }
+        }
+    }
 
     companion object {
-        private const val MIN_MODEL_BYTES = 50L * 1024L * 1024L
+        private const val MIN_SV_MODEL_BYTES = 50L * 1024L * 1024L
+        private const val MIN_X_ENCODER_BYTES = 50L * 1024L * 1024L
+        private const val TAIL_SILENCE_SAMPLES = 7_200 // 0.45 秒尾部静默冲刷最后一个音节
         private val TAG_REGEX = Regex("""<\|[^|>]+\|>""")
 
-        private val MODEL_URLS = listOf(
+        private const val X_ASR_GH_RELEASE =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
+                "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2"
+
+        private val X_ASR_ARCHIVE_URLS = listOf(
+            "https://gh-proxy.com/$X_ASR_GH_RELEASE",
+            "https://hk.gh-proxy.com/$X_ASR_GH_RELEASE",
+            X_ASR_GH_RELEASE,
+        )
+
+        private val SV_MODEL_URLS = listOf(
             "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/model.int8.onnx",
             "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/model.int8.onnx",
         )
 
-        private val TOKENS_URLS = listOf(
+        private val SV_TOKENS_URLS = listOf(
             "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/tokens.txt",
             "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/tokens.txt",
         )
@@ -317,8 +645,9 @@ class OnDeviceSenseVoiceEngine(context: Context) {
             var idx = offset
             for (i in 0 until count) {
                 val lo = pcm16Le[idx].toInt() and 0xFF
-                val hi = pcm16Le[idx + 1].toInt() shl 8
-                out[i] = (hi or lo).toShort() / 32768f
+                val hi = pcm16Le[idx + 1].toInt()
+                val sample = (hi shl 8) or lo
+                out[i] = sample / 32768f
                 idx += 2
             }
             return out

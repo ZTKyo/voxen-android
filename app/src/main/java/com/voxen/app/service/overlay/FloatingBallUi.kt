@@ -246,8 +246,9 @@ fun FloatingOrbContent(
 }
 
 /**
- * 极淡渐变呼吸光晕（录音输入态）：
- * 慢周期自然呼吸 + 极平缓低通音量增益，三段径向渐变羽化至 0 透明度，安静高级、完全无抖动。
+ * 极淡高级流彩渐变呼吸光晕（录音输入态）：
+ * 借鉴网易叭哥说与商业级声波光环美学，用低饱和清透天青 → 雾靛蓝 → 柔薰衣草紫 → 浅珊瑚粉流光缓慢旋转，
+ * 叠合径向羽化与随音量微幅舒张，白底暗底均柔和克制、清晰可辨、毫无廉价感。
  */
 @Composable
 private fun SubtleAmbientGlowRing(
@@ -264,35 +265,70 @@ private fun SubtleAmbientGlowRing(
         ),
         label = "haloBreath",
     )
+    val hueAngle by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 4600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "haloOrbit",
+    )
     val dampedAudio by animateFloatAsState(
         targetValue = smoothAudioGlow.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 260, easing = LinearEasing),
+        animationSpec = tween(durationMillis = 220, easing = LinearEasing),
         label = "dampedAudio",
     )
 
     Canvas(modifier = modifier) {
         val cx = size.width / 2f
         val cy = size.height / 2f
-        val baseRadius = size.minDimension * 0.42f
-        val dynamicExpand = size.minDimension * (0.045f * breath + 0.045f * dampedAudio)
-        val outerRadius = (baseRadius + dynamicExpand).coerceAtMost(size.minDimension * 0.5f)
+        val center = Offset(cx, cy)
+        val orbRadius = 23.dp.toPx()
+        val maxOuter = size.minDimension * 0.5f
+        val expand = (2.8f * breath + 4.8f * dampedAudio).dp.toPx()
 
-        // 柔和精致多层渐变光晕：内圈淡雾灰蓝 → 中圈柔滑羽化 → 外圈完全隐没
-        val peakAlpha = 0.18f + 0.05f * breath + 0.08f * dampedAudio
-        val midAlpha = peakAlpha * 0.45f
-        drawCircle(
-            brush = Brush.radialGradient(
-                colorStops = arrayOf(
-                    0.54f to Color(0xFF23262F).copy(alpha = peakAlpha),
-                    0.78f to Color(0xFF6B7280).copy(alpha = midAlpha),
-                    1.00f to Color.Transparent,
-                ),
-                center = Offset(cx, cy),
-                radius = outerRadius,
+        // 多层极淡同心彩色流光羽化圈（外圈极淡雾化 → 内圈微透亮环），自然模拟径向渐变散光
+        val outerAlpha = 0.09f + 0.05f * breath + 0.08f * dampedAudio
+        val midAlpha = 0.16f + 0.06f * breath + 0.10f * dampedAudio
+        val rimAlpha = 0.42f + 0.12f * breath + 0.18f * dampedAudio
+
+        fun pastelSweep(alpha: Float) = Brush.sweepGradient(
+            colors = listOf(
+                Color(0xFF4CC9FF).copy(alpha = alpha), // 清透天青
+                Color(0xFF7B88FF).copy(alpha = alpha), // 柔雾靛蓝
+                Color(0xFFC87DFF).copy(alpha = alpha), // 轻薰衣草紫
+                Color(0xFFFF8BC6).copy(alpha = alpha), // 淡珊瑚粉
+                Color(0xFF4CC9FF).copy(alpha = alpha),
             ),
-            radius = outerRadius,
-            center = Offset(cx, cy),
+            center = center,
         )
+
+        rotate(degrees = hueAngle, pivot = center) {
+            // 1. 最外层极淡雾化流彩散晕（严控半径留足 3.8dp 描边余量，避免正方形画布边缘裁切）
+            val r3 = (orbRadius + 6.2.dp.toPx() + expand).coerceAtMost(maxOuter - 3.8.dp.toPx())
+            drawCircle(
+                brush = pastelSweep(outerAlpha),
+                radius = r3,
+                center = center,
+                style = Stroke(width = 6.8.dp.toPx()),
+            )
+            // 2. 中层柔光过渡彩环
+            val r2 = (orbRadius + 3.0.dp.toPx() + expand * 0.55f).coerceAtMost(maxOuter - 2.6.dp.toPx())
+            drawCircle(
+                brush = pastelSweep(midAlpha),
+                radius = r2,
+                center = center,
+                style = Stroke(width = 4.6.dp.toPx()),
+            )
+            // 3. 紧贴墨黑球缘的细腻流光亮边
+            drawCircle(
+                brush = pastelSweep(rimAlpha),
+                radius = orbRadius + 0.9.dp.toPx(),
+                center = center,
+                style = Stroke(width = 1.6.dp.toPx()),
+            )
+        }
     }
 }
 

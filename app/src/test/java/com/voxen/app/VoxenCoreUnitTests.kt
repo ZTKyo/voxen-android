@@ -14,6 +14,7 @@ import com.voxen.app.engine.OnDeviceSenseVoiceEngine
 import com.voxen.app.engine.OpenAiBatchAsrEngine
 import com.voxen.app.engine.OutputGuard
 import com.voxen.app.engine.RealtimeProtocolCodec
+import com.voxen.app.engine.TranscriptRefiner
 import com.voxen.app.service.StreamingTextDiff
 import com.voxen.app.service.TextSplice
 import org.json.JSONObject
@@ -265,5 +266,53 @@ class VoxenCoreUnitTests {
         assertEquals(6, op4.deleteCount)
         assertEquals("说到一半取消", op4.expectedTail)
         assertEquals("", op4.appendText)
+    }
+
+    @Test
+    fun transcriptRefiner_fixesCaseNumbersHomophonesAndProtectsFacts() {
+        val fakePinyin = object : TranscriptRefiner.PinyinSource {
+            private val map = mapOf(
+                '硅' to "gui", '归' to "gui", '基' to "ji", '迹' to "ji", '机' to "ji",
+                '流' to "liu", '动' to "dong", '消' to "xiao", '硝' to "xiao", '泡' to "pao",
+                '炮' to "pao", '耗' to "hao", '剂' to "ji",
+            )
+            override fun syllable(c: Char): String? = map[c]
+        }
+        val prev = TranscriptRefiner.pinyinSource
+        TranscriptRefiner.pinyinSource = fakePinyin
+        try {
+            val vocab = listOf("SenseVoice", "DeepSeek V4 Flash", "硅基流动", "消泡剂")
+
+            // 1. 英文大小写还原 + 术语吸附 + 带单位汉字数字规整
+            assertEquals(
+                "SenseVoice 模型大小是365.8兆。",
+                TranscriptRefiner.refine("SENSEVOI 模型大小是三百六十五点八兆。", vocab),
+            )
+            // 2. X-ASR 输出小写 + 版本号口语词 + 标点多余空格清理
+            assertEquals(
+                "请用 DeepSeek V4 Flash，帮我润色。",
+                TranscriptRefiner.refine("请用 deepseek v four flash， 帮我润色。", vocab),
+            )
+            // 3. 常见缩写保留全大写 + 拆写字母合并（J S O N -> JSON）
+            assertEquals(
+                "这个 API 返回 JSON 格式的数据大概420毫秒。",
+                TranscriptRefiner.refine("这个 API 返回 J S O N 格式的数据大概四百二十毫秒。", emptyList()),
+            )
+            // 4. 拼音同音/近音术语吸附（硅迹流动/归机流动 → 硅基流动，消耗剂/硝炮剂 → 消泡剂）
+            assertEquals("把硅基流动换成消泡剂", TranscriptRefiner.refine("把硅迹流动换成消耗剂", vocab))
+            assertEquals("把硅基流动换成消泡剂", TranscriptRefiner.refine("把归机流动换成硝炮剂", vocab))
+            // 5. 数字先后顺序 + 否定事实护栏：阻止大模型把“23毫秒，不是32毫秒”改反
+            val rawFact = "延迟是23毫秒，不是32毫秒。"
+            val flipped = "延迟是32毫秒，不是23毫秒。"
+            assertTrue(TranscriptRefiner.violatesFacts(rawFact, flipped))
+            assertEquals(
+                rawFact,
+                OutputGuard.sanitize(flipped, rawFact, BuiltInModes.LIGHT_EDIT_ID, emptyList()),
+            )
+            // 6. 数值被大模型篡改（365.8 → 3650.8）时自动回退原文
+            assertTrue(TranscriptRefiner.violatesFacts("大小是365.8兆", "大小是3650.8兆"))
+        } finally {
+            TranscriptRefiner.pinyinSource = prev
+        }
     }
 }

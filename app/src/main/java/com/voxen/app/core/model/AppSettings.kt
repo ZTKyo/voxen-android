@@ -36,11 +36,34 @@ enum class AsrProtocol(val label: String, val badge: String, val summary: String
 }
 
 @Serializable
+enum class LocalModelTier(
+    val title: String,
+    val badge: String,
+    val sizeLabel: String,
+    val summary: String,
+) {
+    X_ASR_STREAMING_480MS(
+        title = "X-ASR 真流式（中英 + 标点）",
+        badge = "推荐 · 逐字流式",
+        sizeLabel = "约 128MB",
+        summary = "真正逐字平滑上屏不乱跳，中英混说、自然大小写与中文术语显著强于 SenseVoice，停说秒出稿",
+    ),
+    SENSEVOICE_INT8(
+        title = "SenseVoiceSmall INT8（多语种）",
+        badge = "兼容 · 含粤日韩",
+        sizeLabel = "约 228MB",
+        summary = "支持中/英/粤/日/韩 5 语种的经典整句模型（适合需要粤语或日韩识别的场景）",
+    ),
+}
+
+@Serializable
 data class AsrConfig(
     val protocol: AsrProtocol = AsrProtocol.OPENAI_COMPAT_HTTP,
     val providerLabel: String = "硅基流动（免费 SenseVoice）",
     val baseUrl: String = "https://api.siliconflow.cn/v1",
     val model: String = "FunAudioLLM/SenseVoiceSmall",
+    /** 本地离线模型档位：默认推荐新一代 X-ASR 480ms 真流式 */
+    val localModelTier: LocalModelTier = LocalModelTier.X_ASR_STREAMING_480MS,
     /** 留空表示自动检测语言；中英混说建议填 "zh" 或 "auto" */
     val language: String = "zh",
     /** 批处理 HTTP 上传前硬件压缩为 32kbps AAC(.m4a)，体积缩小 ~88%，显著降低上传耗时 */
@@ -141,6 +164,8 @@ data class AppSettings(
     val maxHistoryItems: Int = 100,
     val onboardingCompleted: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    /** 已应用的内置提示词版本，低于 BuiltInModes.PROMPT_VERSION 时自动刷新内置模式提示词 */
+    val builtInPromptVersion: Int = 0,
 ) {
     fun activeMode(): ProcessingMode =
         modes.firstOrNull { it.id == activeModeId }

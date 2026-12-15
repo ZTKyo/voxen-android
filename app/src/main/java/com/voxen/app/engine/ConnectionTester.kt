@@ -32,12 +32,13 @@ object ConnectionTester {
         val started = System.currentTimeMillis()
         when (config.protocol) {
             AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
-                if (localEngine == null || !localEngine.isModelReady()) {
+                val effective = localEngine?.resolveEffectiveTier(config.localModelTier)
+                if (localEngine == null || effective == null) {
                     ConnectionCheckResult(false, 0L, "离线模型尚未下载，请先点击上方一键下载")
                 } else {
-                    localEngine.warmUp(config.language)
+                    localEngine.warmUp(effective, config.language)
                     val elapsed = System.currentTimeMillis() - started
-                    ConnectionCheckResult(true, elapsed, "本地离线 SenseVoice 已就绪并完成热加载（${elapsed} ms）")
+                    ConnectionCheckResult(true, elapsed, "本地「${effective.title}」已就绪并完成热加载（${elapsed} ms）")
                 }
             }
             AsrProtocol.DOUBAO_STREAMING_WS -> {

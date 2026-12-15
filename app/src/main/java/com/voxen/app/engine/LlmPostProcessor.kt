@@ -60,7 +60,7 @@ class LlmPostProcessor {
         asrConfig: AsrConfig = AsrConfig(),
         forceRunLlm: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
-        val trimmedRaw = rawTranscript.trim()
+        val trimmedRaw = TranscriptRefiner.refine(rawTranscript.trim(), vocabulary)
         if (trimmedRaw.isEmpty()) return@withContext ""
         if (!forceRunLlm && shouldBypassLlm(trimmedRaw, mode, asrConfig, config)) {
             return@withContext OutputGuard.applyReplacements(trimmedRaw, replacements)
@@ -73,6 +73,8 @@ class LlmPostProcessor {
         val systemMsg = buildSystemPrompt(mode, vocabulary)
         val userMsg = buildUserPrompt(trimmedRaw, sourceAppLabel)
         val maxTokens = computeMaxTokens(trimmedRaw, mode.id)
+        // 轻度纠错/忠实转写要求零随机性，杜绝同义词替换；仅需求整理保留用户配置温度
+        val temperature = if (mode.id == BuiltInModes.PROMPT_ORGANIZER_ID) config.temperature.toDouble() else 0.0
 
         val responseText = try {
             callChatCompletion(
@@ -81,6 +83,7 @@ class LlmPostProcessor {
                 systemPrompt = systemMsg,
                 userMessage = userMsg,
                 maxTokens = maxTokens,
+                temperature = temperature,
                 includeThinkingFlags = config.disableThinking,
             )
         } catch (e: ApiHttpException) {
@@ -91,6 +94,7 @@ class LlmPostProcessor {
                     systemPrompt = systemMsg,
                     userMessage = userMsg,
                     maxTokens = maxTokens,
+                    temperature = temperature,
                     includeThinkingFlags = false,
                 )
             } else {
@@ -112,6 +116,7 @@ class LlmPostProcessor {
         systemPrompt: String,
         userMessage: String,
         maxTokens: Int,
+        temperature: Double,
         includeThinkingFlags: Boolean,
     ): String {
         val baseUrl = HttpClients.normalizeHttpBaseUrl(config.baseUrl)
@@ -119,7 +124,7 @@ class LlmPostProcessor {
 
         val payload = JSONObject().apply {
             put("model", modelName)
-            put("temperature", config.temperature.toDouble())
+            put("temperature", temperature)
             put("max_tokens", maxTokens)
             if (includeThinkingFlags) {
                 attachThinkingDisableIfNeeded(this, modelName, baseUrl)
@@ -164,7 +169,7 @@ class LlmPostProcessor {
         append(OUTPUT_BOUNDARY)
         val terms = vocabulary.map { it.trim() }.filter { it.isNotEmpty() }
         if (terms.isNotEmpty()) {
-            append("\n\n术语参考（仅当语音提到时统一写法）：")
+            append("\n\n术语表（标准写法；语音若出现读音相近的词，请按此写法）：")
             append(terms.joinToString("、"))
         }
     }

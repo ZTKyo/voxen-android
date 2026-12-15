@@ -168,7 +168,12 @@ class DictationPipeline(
 
         // 零阻塞内存快照，瞬间开麦
         val settings = settingsRepository.current()
-        if (settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && !localSenseVoiceEngine.isModelReady()) {
+        val effectiveLocalTier = if (settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX) {
+            localSenseVoiceEngine.resolveEffectiveTier(settings.asr.localModelTier)
+        } else {
+            null
+        }
+        if (settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && effectiveLocalTier == null) {
             showBanner(RecoveryBanner.Notice("请先在 Voxen「配置 → 语音识别」一键下载本地离线模型", isError = true))
             onHapticEvent(HapticKind.ERROR)
             return
@@ -195,8 +200,8 @@ class DictationPipeline(
 
         // 后台异步预热：连接池预建 TLS + 本地模型预热 + 捕获当前上下文（全部不阻塞开麦！）
         scope.launch(Dispatchers.IO) {
-            if (settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX) {
-                localSenseVoiceEngine.warmUp(settings.asr.language)
+            if (effectiveLocalTier != null) {
+                localSenseVoiceEngine.warmUp(effectiveLocalTier, settings.asr.language)
             } else if (settings.asr.protocol == AsrProtocol.OPENAI_COMPAT_HTTP) {
                 HttpClients.preWarmOrigin(settings.asr.baseUrl)
             }
@@ -208,10 +213,10 @@ class DictationPipeline(
             capturedContext = InputAccessibilityService.captureSurroundingContext()
         }
 
-        // 流式协议：开麦瞬间同步建立 WebSocket 长连接并挂接实时上字回调
-        streamingSession = createStreamingSessionIfNeeded(settings)
+        // 流式协议（含本机 X-ASR 真流式 + 豆包/百炼/OpenAI 云端真流式）：开麦瞬间建立流式会话
+        streamingSession = createStreamingSessionIfNeeded(settings, effectiveLocalTier)
 
-        val keepMemPcm = settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX
+        val keepMemPcm = effectiveLocalTier == com.voxen.app.core.model.LocalModelTier.SENSEVOICE_INT8
 
         scope.launch {
             try {
@@ -250,9 +255,10 @@ class DictationPipeline(
                 )
             }
             startElapsedTimer()
+            // 仅当使用旧版 SenseVoice 整句模型时才启用滑窗预览；X-ASR 480ms 已通过原生 OnlineRecognizer 逐字真流式输出！
             if (settings.liveStreamingInput &&
-                settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX &&
-                localSenseVoiceEngine.isModelReady()
+                effectiveLocalTier == com.voxen.app.core.model.LocalModelTier.SENSEVOICE_INT8 &&
+                streamingSession == null
             ) {
                 startLocalLivePreviewLoop(settings)
             }
@@ -465,13 +471,25 @@ class DictationPipeline(
         streamingSession = null
     }
 
-    private fun createStreamingSessionIfNeeded(settings: AppSettings): StreamingAsrSession? {
+    private fun createStreamingSessionIfNeeded(
+        settings: AppSettings,
+        effectiveLocalTier: com.voxen.app.core.model.LocalModelTier? = null,
+    ): StreamingAsrSession? {
         val partialCallback: ((String) -> Unit)? = if (settings.liveStreamingInput) {
             { partial -> onLivePartialTranscript(partial) }
         } else {
             null
         }
         return when (settings.asr.protocol) {
+            AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
+                val tier = effectiveLocalTier ?: localSenseVoiceEngine.resolveEffectiveTier(settings.asr.localModelTier)
+                if (tier == com.voxen.app.core.model.LocalModelTier.X_ASR_STREAMING_480MS) {
+                    localSenseVoiceEngine.createLocalStreamingSession(onPartialText = partialCallback)
+                } else {
+                    null
+                }
+            }
+
             AsrProtocol.DOUBAO_STREAMING_WS -> runCatching {
                 DoubaoStreamingAsrSession(
                     config = settings.asr,
@@ -490,14 +508,13 @@ class DictationPipeline(
                 )
             }.getOrNull()
 
-            AsrProtocol.LOCAL_SENSEVOICE_ONNX,
             AsrProtocol.OPENAI_COMPAT_HTTP -> null
         }
     }
 
     /**
-     * 方案 A：针对本机离线 SenseVoice 启动轻量滑窗预览循环，
-     * 每 650ms 在后台对累计内存 PCM 推理一次，实现“纯离线也能边说边在输入框长字”！
+     * 方案 A（SenseVoice 兼容档）：每 650ms 在后台对累计内存 PCM 推理一次。
+     * 若升级到 X-ASR 480ms 则走原生逐字真流式，不会进入此滑窗循环。
      */
     private fun startLocalLivePreviewLoop(settings: AppSettings) {
         localLivePreviewJob?.cancel()
@@ -512,7 +529,11 @@ class DictationPipeline(
                 ) {
                     lastDecodedBytes = pcm.size
                     val partial = runCatching {
-                        localSenseVoiceEngine.transcribePcm16(pcm, settings.asr.language)
+                        localSenseVoiceEngine.transcribePcm16(
+                            pcm16Le = pcm,
+                            tier = com.voxen.app.core.model.LocalModelTier.SENSEVOICE_INT8,
+                            language = settings.asr.language,
+                        )
                     }.getOrNull().orEmpty()
                     if (partial.isNotBlank() && _uiState.value.phase == OrbPhase.RECORDING) {
                         onLivePartialTranscript(partial)
@@ -525,7 +546,8 @@ class DictationPipeline(
 
     private fun onLivePartialTranscript(rawPartial: String) {
         if (!liveSyncHealthy || _uiState.value.phase != OrbPhase.RECORDING) return
-        val cleaned = rawPartial.trim()
+        // 流式上字同步过一遍零延迟精修（去全大写、数字规整、术语同音吸附），边说边出字也干净整齐！
+        val cleaned = TranscriptRefiner.refine(rawPartial.trim(), activeSettings.vocabulary)
         if (cleaned.isEmpty()) return
         val now = System.currentTimeMillis()
         if (now - lastLiveUpdateMs < LIVE_DIFF_THROTTLE_MS) return
@@ -582,26 +604,28 @@ class DictationPipeline(
 
         val rawTranscript: String = try {
             when {
-                // ① 本地离线 SenseVoice INT8（零网络、零磁盘 IO，直接消费内存 PCM！）
-                settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
-                    if (inMemoryPcm != null) {
-                        localSenseVoiceEngine.transcribePcm16(inMemoryPcm, settings.asr.language)
-                    } else {
-                        localSenseVoiceEngine.transcribeWavFile(wavFile, settings.asr.language)
-                    }
-                }
-
-                // ② 真流式 WebSocket 已并发完成
+                // ① 真流式会话已并发完成（含本机 X-ASR 480ms 真流式 + 豆包/百炼/OpenAI 云端真流式！）
                 parallelWsResult != null -> {
                     parallelWsResult.getOrElse { wsErr ->
                         if (wsErr is CancellationException) throw wsErr
-                        if (settings.asr.autoFallbackToHttp && settings.asr.protocol == AsrProtocol.OPENAI_REALTIME_WS) {
+                        if (settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX) {
+                            localSenseVoiceEngine.transcribeWavFile(wavFile, settings.asr.localModelTier, settings.asr.language)
+                        } else if (settings.asr.autoFallbackToHttp && settings.asr.protocol == AsrProtocol.OPENAI_REALTIME_WS) {
                             val r = batchAsrEngine.transcribeFileTimed(wavFile, settings.asr, settings.vocabulary)
                             encodeMs = r.encodeMs
                             r.text
                         } else {
                             throw wsErr
                         }
+                    }
+                }
+
+                // ② 本地离线整句识别（SenseVoice 内存直读或 X-ASR 重试回放）
+                settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
+                    if (inMemoryPcm != null) {
+                        localSenseVoiceEngine.transcribePcm16(inMemoryPcm, settings.asr.localModelTier, settings.asr.language)
+                    } else {
+                        localSenseVoiceEngine.transcribeWavFile(wavFile, settings.asr.localModelTier, settings.asr.language)
                     }
                 }
 
@@ -618,6 +642,13 @@ class DictationPipeline(
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             asrError = e
+            ""
+        }
+
+        // 所有引擎的原始识别输出先过一遍微秒级确定性精修（自然英文大小写、带单位数字规整、拼音同音术语吸附）
+        val refinedTranscript = if (rawTranscript.isNotBlank()) {
+            TranscriptRefiner.refine(rawTranscript, settings.vocabulary)
+        } else {
             ""
         }
 
@@ -652,7 +683,7 @@ class DictationPipeline(
             return
         }
 
-        if (rawTranscript.isBlank()) {
+        if (refinedTranscript.isBlank()) {
             eraseLiveDraftIfAny(surrounding)
             resetToIdle()
             showBanner(RecoveryBanner.Notice("未识别到有效内容", isError = false), autoHideMs = 2000L)
@@ -660,7 +691,7 @@ class DictationPipeline(
         }
 
         // 判断是否命中零等待直出（忠实模式 / 豆包原生顺滑 / 短句极速直出）
-        val willRunLlm = !llmProcessor.shouldBypassLlm(rawTranscript, mode, settings.asr, settings.llm)
+        val willRunLlm = !llmProcessor.shouldBypassLlm(refinedTranscript, mode, settings.asr, settings.llm)
         if (willRunLlm) {
             _uiState.update { it.copy(phase = OrbPhase.THINKING) }
         }
@@ -669,7 +700,7 @@ class DictationPipeline(
         var llmFailedNotice: String? = null
         val finalText = try {
             llmProcessor.process(
-                rawTranscript = rawTranscript,
+                rawTranscript = refinedTranscript,
                 mode = mode,
                 config = settings.llm,
                 vocabulary = settings.vocabulary,
@@ -681,7 +712,7 @@ class DictationPipeline(
             if (e is CancellationException) throw e
             if (settings.llm.fallbackToRawOnFailure) {
                 llmFailedNotice = "AI 整理超时，已先填入原文"
-                OutputGuard.applyReplacements(rawTranscript, settings.replacements)
+                OutputGuard.applyReplacements(refinedTranscript, settings.replacements)
             } else {
                 val retainedPath = audioStore.retain(wavFile)
                 val errMsg = "AI 整理失败：${HttpClients.friendlyError(e)}"
@@ -693,7 +724,7 @@ class DictationPipeline(
                     errorMsg = errMsg,
                     audioPath = retainedPath,
                     maxItems = settings.maxHistoryItems,
-                    rawText = rawTranscript,
+                    rawText = refinedTranscript,
                     asrEngineLabel = settings.asr.protocol.badge,
                 )
                 resetToIdle()
@@ -701,7 +732,7 @@ class DictationPipeline(
                 if (retainedPath != null && savedId > 0L) {
                     showBanner(RecoveryBanner.RetryAvailable(errMsg, savedId), autoHideMs = 12_000L)
                 } else {
-                    showBanner(RecoveryBanner.CopyAvailable("AI 整理失败 · 可复制语音原文", rawTranscript), autoHideMs = 10_000L)
+                    showBanner(RecoveryBanner.CopyAvailable("AI 整理失败 · 可复制语音原文", refinedTranscript), autoHideMs = 10_000L)
                 }
                 return
             }

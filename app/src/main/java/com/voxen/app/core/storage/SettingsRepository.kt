@@ -142,10 +142,20 @@ class SettingsRepository(
     }
 
     private fun ensureBuiltInModesPresent(input: AppSettings): AppSettings {
-        val existingIds = input.modes.map { it.id }.toSet()
-        val missingBuiltIns = BuiltInModes.defaults().filter { it.id !in existingIds }
-        if (missingBuiltIns.isEmpty()) return input
-        return input.copy(modes = missingBuiltIns + input.modes)
+        val defaults = BuiltInModes.defaults()
+        var result = input
+        // 内置提示词升级：旧版本用户手机上保存的仍是旧提示词，需一次性刷新为最新版
+        if (input.builtInPromptVersion < BuiltInModes.PROMPT_VERSION) {
+            val refreshed = input.modes.map { m ->
+                val d = defaults.firstOrNull { it.id == m.id && m.builtIn }
+                if (d != null) m.copy(systemPrompt = d.systemPrompt, description = d.description) else m
+            }
+            result = input.copy(modes = refreshed, builtInPromptVersion = BuiltInModes.PROMPT_VERSION)
+        }
+        val existingIds = result.modes.map { it.id }.toSet()
+        val missingBuiltIns = defaults.filter { it.id !in existingIds }
+        if (missingBuiltIns.isEmpty()) return result
+        return result.copy(modes = missingBuiltIns + result.modes)
     }
 
     private data class SecretsSnapshot(
