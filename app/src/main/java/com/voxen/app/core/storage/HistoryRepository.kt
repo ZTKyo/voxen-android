@@ -27,7 +27,7 @@ class HistoryRepository(
     val lastSuccessText: StateFlow<String> = _lastSuccessText.asStateFlow()
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
-        val all = queryAll()
+        val all = runCatching { queryAll() }.getOrDefault(emptyList())
         _records.value = all
         _lastSuccessText.value = all.firstOrNull { it.status == RecordStatus.SUCCESS && it.displayText.isNotBlank() }
             ?.displayText.orEmpty()
@@ -82,10 +82,11 @@ class HistoryRepository(
 
     private fun queryAll(): List<DictationRecord> {
         val result = mutableListOf<DictationRecord>()
-        val db = dbHelper.readableDatabase
+        // 使用 writableDatabase 确保 v1→v2 迁移始终在可写句柄下平滑完成
+        val db = dbHelper.writableDatabase
         db.query(TABLE_NAME, null, null, null, null, null, "$COL_CREATED_AT DESC").use { cursor ->
             while (cursor.moveToNext()) {
-                result += cursor.toRecord()
+                runCatching { cursor.toRecord() }.getOrNull()?.let { result += it }
             }
         }
         return result
@@ -133,26 +134,26 @@ class HistoryRepository(
     }
 
     private fun android.database.Cursor.toRecord(): DictationRecord = DictationRecord(
-        id = getLong(getColumnIndexOrThrow(COL_ID)),
-        createdAtMs = getLong(getColumnIndexOrThrow(COL_CREATED_AT)),
-        modeId = getString(getColumnIndexOrThrow(COL_MODE_ID)),
-        modeName = getString(getColumnIndexOrThrow(COL_MODE_NAME)),
-        rawText = getString(getColumnIndexOrThrow(COL_RAW_TEXT)),
-        finalText = getString(getColumnIndexOrThrow(COL_FINAL_TEXT)),
-        sourcePackage = getString(getColumnIndexOrThrow(COL_SOURCE_PKG)),
-        sourceAppLabel = getString(getColumnIndexOrThrow(COL_SOURCE_APP)),
-        durationMs = getLong(getColumnIndexOrThrow(COL_DURATION_MS)),
+        id = getLongSafe(COL_ID),
+        createdAtMs = getLongSafe(COL_CREATED_AT),
+        modeId = getStringSafe(COL_MODE_ID),
+        modeName = getStringSafe(COL_MODE_NAME),
+        rawText = getStringSafe(COL_RAW_TEXT),
+        finalText = getStringSafe(COL_FINAL_TEXT),
+        sourcePackage = getStringSafe(COL_SOURCE_PKG),
+        sourceAppLabel = getStringSafe(COL_SOURCE_APP),
+        durationMs = getLongSafe(COL_DURATION_MS),
         stopCaptureMs = getLongSafe(COL_STOP_MS),
         encodeMs = getLongSafe(COL_ENCODE_MS),
-        asrLatencyMs = getLong(getColumnIndexOrThrow(COL_ASR_MS)),
-        llmLatencyMs = getLong(getColumnIndexOrThrow(COL_LLM_MS)),
+        asrLatencyMs = getLongSafe(COL_ASR_MS),
+        llmLatencyMs = getLongSafe(COL_LLM_MS),
         insertLatencyMs = getLongSafe(COL_INSERT_MS),
         totalWaitMs = getLongSafe(COL_TOTAL_WAIT_MS),
         asrEngineLabel = getStringSafe(COL_ASR_ENGINE),
-        status = runCatching { RecordStatus.valueOf(getString(getColumnIndexOrThrow(COL_STATUS))) }
+        status = runCatching { RecordStatus.valueOf(getStringSafe(COL_STATUS)) }
             .getOrDefault(RecordStatus.SUCCESS),
-        errorMessage = getString(getColumnIndexOrThrow(COL_ERROR)),
-        audioPath = getString(getColumnIndexOrThrow(COL_AUDIO_PATH)),
+        errorMessage = getStringSafe(COL_ERROR),
+        audioPath = getNullableStringSafe(COL_AUDIO_PATH),
     )
 
     private fun android.database.Cursor.getLongSafe(col: String): Long {
@@ -163,6 +164,11 @@ class HistoryRepository(
     private fun android.database.Cursor.getStringSafe(col: String): String {
         val idx = getColumnIndex(col)
         return if (idx >= 0 && !isNull(idx)) getString(idx).orEmpty() else ""
+    }
+
+    private fun android.database.Cursor.getNullableStringSafe(col: String): String? {
+        val idx = getColumnIndex(col)
+        return if (idx >= 0 && !isNull(idx)) getString(idx) else null
     }
 
     private class HistoryDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
@@ -202,14 +208,25 @@ class HistoryRepository(
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             if (oldVersion < 2) {
-                val alters = listOf(
-                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_STOP_MS INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_ENCODE_MS INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_INSERT_MS INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_TOTAL_WAIT_MS INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_ASR_ENGINE TEXT NOT NULL DEFAULT ''",
+                val existingCols = mutableSetOf<String>()
+                db.rawQuery("PRAGMA table_info($TABLE_NAME)", null).use { c ->
+                    val nameIdx = c.getColumnIndex("name")
+                    while (c.moveToNext()) {
+                        if (nameIdx >= 0) existingCols += c.getString(nameIdx)
+                    }
+                }
+                val columnsToAdd = listOf(
+                    COL_STOP_MS to "INTEGER NOT NULL DEFAULT 0",
+                    COL_ENCODE_MS to "INTEGER NOT NULL DEFAULT 0",
+                    COL_INSERT_MS to "INTEGER NOT NULL DEFAULT 0",
+                    COL_TOTAL_WAIT_MS to "INTEGER NOT NULL DEFAULT 0",
+                    COL_ASR_ENGINE to "TEXT NOT NULL DEFAULT ''",
                 )
-                alters.forEach { sql -> runCatching { db.execSQL(sql) } }
+                columnsToAdd.forEach { (col, def) ->
+                    if (col !in existingCols) {
+                        db.execSQL("ALTER TABLE $TABLE_NAME ADD COLUMN $col $def")
+                    }
+                }
             }
         }
     }

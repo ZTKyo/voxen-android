@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android"
-    android:shape="rectangle">
-    <gradient
-        android:type="radial"
-        android:centerX="0.5"
-        android:centerY="0.42"
-        android:gradientRadius="85%p"
-        android:startColor="#222227"
-        android:endColor="#111114" />
-</shape>
+<!-- 纯 VectorDrawable 自适应背景（杜绝 <shape> 径向 %p 在 HyperOS/Android 16 启动页解析异常） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#131317"
+        android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+    <path
+        android:fillColor="#1D1D23"
+        android:pathData="M54,8 c25.4,0 46,20.6 46,46 c0,25.4 -20.6,46 -46,46 c-25.4,0 -46,-20.6 -46,-46 c0,-25.4 20.6,-46 46,-46 Z" />
+</vector>

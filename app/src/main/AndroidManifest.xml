@@ -40,6 +40,13 @@
             </intent-filter>
         </activity>
 
+        <!-- 独立进程极简崩溃诊断页：零 Compose/JNI 依赖，发生未捕获异常时保底展示与复制日志 -->
+        <activity
+            android:name=".core.diag.CrashReportActivity"
+            android:exported="false"
+            android:process=":crash"
+            android:excludeFromRecents="true" />
+
         <!--
             空闲时仅声明 specialUse，进入录音瞬间动态提升至 specialUse|microphone，
             停止录音立即降级，保证待机时不触发系统绿色麦克风占用圆点并降低耗电。

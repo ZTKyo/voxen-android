@@ -57,7 +57,7 @@ import com.voxen.app.ui.theme.VoxenTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
         val container = (application as VoxenApp).container
 
         setContent {
@@ -118,6 +118,7 @@ private fun VoxenRootApp(container: AppContainer) {
         AnimatedContent(
             targetState = currentTab,
             transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(130)) },
+            modifier = Modifier.fillMaxSize(),
             label = "tabTransition",
         ) { tab ->
             when (tab) {
