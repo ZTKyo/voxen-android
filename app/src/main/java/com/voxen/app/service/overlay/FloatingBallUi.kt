@@ -1,5 +1,6 @@
 package com.voxen.app.service.overlay
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
@@ -17,6 +18,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -24,6 +26,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,14 +72,17 @@ import com.voxen.app.ui.theme.VoxenIcons
 import com.voxen.app.ui.theme.VoxenMark
 import com.voxen.app.ui.theme.VoxenPalette
 import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
  * Voxen 精细化五态悬浮球（完全重做）：
  * 1. 弹出激活态：44dp 纯墨黑圆球 + 原创 3×3 声阵 V 标识
  * 2. 静置缩回态：2.5 秒无操作后平滑缩回至 34dp 小巧半透明圆球（精准对标截图 Typeless 尺寸），阅读零遮挡
- * 3. 录音输入态：46dp 稳重墨黑圆球，彻底取消抖动竖条，改为球缘「极淡柔和径向渐变呼吸光晕」
+ * 3. 录音输入态：46dp 稳重墨黑圆球 + 球内丝滑 5 柱人声波形 + 球外「暖橘点阵扩散虚化圆形渐变光晕」
  * 4. 识别/整理态：绝不拉成长条！保持等大 46dp 正圆，呈现精密「流光彗星圆环」动态转圈 + 暗纹 Logo
  * 5. 填入成功轻闪：650ms 简洁对勾回弹
  */
@@ -129,10 +136,10 @@ fun FloatingOrbContent(
         label = "orbAlpha",
     )
 
-    // 缩回态优雅轻贴屏边（对标 Typeless 缩回球距边 ~11dp），弹出/录音/整理自动回中留足光晕边距
+    // 缩回态优雅轻贴屏边（78dp 宿主下 34dp 小球距边 ~12dp，精准对标 Typeless）；弹出/录音/整理原地不动，留足点阵光晕对称扩散边距
     val edgeTuckDp by animateDpAsState(
         targetValue = if (state.phase == OrbPhase.IDLE && shrunk) {
-            if (dockedRight) 6.dp else (-6).dp
+            if (dockedRight) 10.dp else (-10).dp
         } else {
             0.dp
         },
@@ -154,22 +161,39 @@ fun FloatingOrbContent(
                 RecordingCancelChip(visible = isRecording, onClick = onCancelRecording)
             }
 
-            // 固定 68dp 正方形光晕宿主，保证 34dp ↔ 44dp ↔ 46dp 缩放围绕圆心原地进行，零垂直跳动
+            // 固定 78dp 正方形光晕宿主，保证 34dp ↔ 44dp ↔ 46dp 缩放围绕圆心原地进行，且点阵扩散光晕四周零裁切
+            val orbInteraction = remember { MutableInteractionSource() }
+            val orbPressed by orbInteraction.collectIsPressedAsState()
+            val pressScale by animateFloatAsState(
+                targetValue = if (orbPressed) 0.91f else 1f,
+                animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
+                label = "orbPressScale",
+            )
+
             Box(
                 modifier = Modifier
-                    .size(68.dp)
-                    .graphicsLayer { translationX = edgeTuckDp.toPx() },
+                    .size(78.dp)
+                    .graphicsLayer {
+                        translationX = edgeTuckDp.toPx()
+                        scaleX = pressScale
+                        scaleY = pressScale
+                    },
                 contentAlignment = Alignment.Center,
             ) {
-                // 录音态：极淡、丝滑、无抖动的径向渐变呼吸光晕
-                if (isRecording) {
+                // 录音态：暖橘点阵扩散虚化圆形渐变光晕（丝滑淡入舒展与优雅收拢，绝不生硬闪现）
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isRecording,
+                    enter = fadeIn(tween(240)) + scaleIn(spring(dampingRatio = 0.80f), initialScale = 0.78f),
+                    exit = fadeOut(tween(200)) + scaleOut(tween(200), targetScale = 0.82f),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
                     SubtleAmbientGlowRing(
                         smoothAudioGlow = state.smoothAudioGlow,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
 
-                // 悬浮球主体（所有状态均为精致正圆）
+                // 悬浮球主体（所有状态均为精致正圆，内部五态采用丝滑交叉缩放淡入过渡）
                 Box(
                     modifier = Modifier
                         .size(orbDiameter)
@@ -188,7 +212,7 @@ fun FloatingOrbContent(
                             shape = CircleShape,
                         )
                         .combinedClickable(
-                            interactionSource = remember { MutableInteractionSource() },
+                            interactionSource = orbInteraction,
                             indication = null,
                             onClick = onTap,
                             onLongClick = {
@@ -199,40 +223,65 @@ fun FloatingOrbContent(
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    when (state.phase) {
-                        OrbPhase.IDLE -> {
-                            VoxenMark(
-                                modifier = Modifier.size(markSize),
-                                color = VoxenPalette.OrbWhite.copy(alpha = 0.94f),
-                            )
-                        }
+                    val visualMode = when (state.phase) {
+                        OrbPhase.IDLE -> 0
+                        OrbPhase.RECORDING -> 1
+                        OrbPhase.TRANSCRIBING, OrbPhase.THINKING -> 2
+                        OrbPhase.INSERTED_FLASH -> 3
+                    }
+                    AnimatedContent(
+                        targetState = visualMode,
+                        transitionSpec = {
+                            val enterSpec = if (targetState == 3) {
+                                fadeIn(tween(140)) + scaleIn(
+                                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                                    initialScale = 0.65f,
+                                )
+                            } else {
+                                fadeIn(tween(170)) + scaleIn(tween(170), initialScale = 0.82f)
+                            }
+                            enterSpec togetherWith (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.82f))
+                        },
+                        contentAlignment = Alignment.Center,
+                        label = "orbPhaseContent",
+                    ) { mode ->
+                        when (mode) {
+                            0 -> {
+                                VoxenMark(
+                                    modifier = Modifier.size(markSize),
+                                    color = VoxenPalette.OrbWhite.copy(alpha = 0.94f),
+                                )
+                            }
 
-                        OrbPhase.RECORDING -> {
-                            // 录音态：球内丝滑 5 柱声波条实时响应人声，球外配合极淡渐变光晕，状态一目了然
-                            SmoothVoiceWaveformBars(
-                                level = state.smoothAudioGlow,
-                                modifier = Modifier.size(width = 25.dp, height = 20.dp),
-                            )
-                        }
+                            1 -> {
+                                // 录音态：球内丝滑 5 柱声波条实时响应人声，球外配合暖橘点阵扩散虚化光晕
+                                SmoothVoiceWaveformBars(
+                                    level = state.smoothAudioGlow,
+                                    modifier = Modifier.size(width = 25.dp, height = 20.dp),
+                                )
+                            }
 
-                        OrbPhase.INSERTED_FLASH -> {
-                            VoxenIcons.Check(
-                                color = VoxenPalette.OrbWhite,
-                                modifier = Modifier.size(19.dp),
-                                strokeRatio = 0.13f,
-                            )
-                        }
+                            3 -> {
+                                VoxenIcons.Check(
+                                    color = VoxenPalette.OrbWhite,
+                                    modifier = Modifier.size(19.dp),
+                                    strokeRatio = 0.13f,
+                                )
+                            }
 
-                        OrbPhase.TRANSCRIBING, OrbPhase.THINKING -> {
-                            // 底层暗纹点阵 + 上层高级流光彗星圆环动态转圈（大小恒定 46dp）
-                            VoxenMark(
-                                modifier = Modifier.size(markSize),
-                                color = VoxenPalette.OrbWhite.copy(alpha = 0.20f),
-                            )
-                            OrbitalCometSpinner(
-                                isThinkingStage = state.phase == OrbPhase.THINKING,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            else -> {
+                                // 底层暗纹点阵 + 上层高级流光彗星圆环动态转圈（大小恒定 46dp）
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    VoxenMark(
+                                        modifier = Modifier.size(markSize),
+                                        color = VoxenPalette.OrbWhite.copy(alpha = 0.20f),
+                                    )
+                                    OrbitalCometSpinner(
+                                        isThinkingStage = state.phase == OrbPhase.THINKING,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -246,9 +295,10 @@ fun FloatingOrbContent(
 }
 
 /**
- * 极淡高级流彩渐变呼吸光晕（录音输入态）：
- * 借鉴网易叭哥说与商业级声波光环美学，用低饱和清透天青 → 雾靛蓝 → 柔薰衣草紫 → 浅珊瑚粉流光缓慢旋转，
- * 叠合径向羽化与随音量微幅舒张，白底暗底均柔和克制、清晰可辨、毫无廉价感。
+ * 暖橘点阵扩散虚化圆形渐变光晕（录音输入态）：
+ * - 整体外轮廓保持纯净圆形，彻底摒弃多色彩虹，采用温润高级的暖橘琥珀色系（#FF7614 → #FFB468）；
+ * - 底层以柔焦径向渐变为虚化底晕，中层叠加正交矩阵半调圆点（呼应 Voxen 3×3 声阵品牌基因），
+ *   由内向外点径渐缩、透明度自然淡出，且每颗微点自带柔焦微晕并随人声与环形扩散波纹轻柔律动。
  */
 @Composable
 private fun SubtleAmbientGlowRing(
@@ -260,23 +310,23 @@ private fun SubtleAmbientGlowRing(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)),
+            animation = tween(durationMillis = 2400, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "haloBreath",
     )
-    val hueAngle by infinite.animateFloat(
+    val diffusionPhase by infinite.animateFloat(
         initialValue = 0f,
-        targetValue = 360f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4600, easing = LinearEasing),
+            animation = tween(durationMillis = 2100, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "haloOrbit",
+        label = "haloDiffusion",
     )
     val dampedAudio by animateFloatAsState(
         targetValue = smoothAudioGlow.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 220, easing = LinearEasing),
+        animationSpec = tween(durationMillis = 140, easing = LinearEasing),
         label = "dampedAudio",
     )
 
@@ -286,49 +336,83 @@ private fun SubtleAmbientGlowRing(
         val center = Offset(cx, cy)
         val orbRadius = 23.dp.toPx()
         val maxOuter = size.minDimension * 0.5f
-        val expand = (2.8f * breath + 4.8f * dampedAudio).dp.toPx()
+        val expand = (2.2f * breath + 3.6f * dampedAudio).dp.toPx()
+        val activeOuter = (orbRadius + 10.2.dp.toPx() + expand).coerceAtMost(maxOuter - 0.6.dp.toPx())
 
-        // 多层极淡同心彩色流光羽化圈（外圈极淡雾化 → 内圈微透亮环），自然模拟径向渐变散光
-        val outerAlpha = 0.09f + 0.05f * breath + 0.08f * dampedAudio
-        val midAlpha = 0.16f + 0.06f * breath + 0.10f * dampedAudio
-        val rimAlpha = 0.42f + 0.12f * breath + 0.18f * dampedAudio
+        // 1. 圆形柔焦虚化暖橘径向渐变底晕（由球缘温润亮橘平滑虚化至透明边缘，无生硬边界）
+        val glowRadius = (activeOuter + 1.2.dp.toPx()).coerceAtMost(maxOuter)
+        val orbFrac = (orbRadius / glowRadius).coerceIn(0.45f, 0.85f)
+        val span = (1f - orbFrac).coerceAtLeast(0.10f)
+        val baseAlpha = 0.24f + 0.08f * breath + 0.14f * dampedAudio
 
-        fun pastelSweep(alpha: Float) = Brush.sweepGradient(
-            colors = listOf(
-                Color(0xFF4CC9FF).copy(alpha = alpha), // 清透天青
-                Color(0xFF7B88FF).copy(alpha = alpha), // 柔雾靛蓝
-                Color(0xFFC87DFF).copy(alpha = alpha), // 轻薰衣草紫
-                Color(0xFFFF8BC6).copy(alpha = alpha), // 淡珊瑚粉
-                Color(0xFF4CC9FF).copy(alpha = alpha),
+        drawCircle(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.00f to Color(0xFFFF7A18).copy(alpha = baseAlpha),
+                    orbFrac to Color(0xFFFF7D1C).copy(alpha = baseAlpha * 0.96f),
+                    (orbFrac + span * 0.28f) to Color(0xFFFF8F35).copy(alpha = baseAlpha * 0.62f),
+                    (orbFrac + span * 0.60f) to Color(0xFFFFAA5C).copy(alpha = baseAlpha * 0.24f),
+                    (orbFrac + span * 0.86f) to Color(0xFFFFC285).copy(alpha = baseAlpha * 0.06f),
+                    1.00f to Color.Transparent,
+                ),
+                center = center,
+                radius = glowRadius,
             ),
+            radius = glowRadius,
             center = center,
         )
 
-        rotate(degrees = hueAngle, pivot = center) {
-            // 1. 最外层极淡雾化流彩散晕（严控半径留足 3.8dp 描边余量，避免正方形画布边缘裁切）
-            val r3 = (orbRadius + 6.2.dp.toPx() + expand).coerceAtMost(maxOuter - 3.8.dp.toPx())
-            drawCircle(
-                brush = pastelSweep(outerAlpha),
-                radius = r3,
-                center = center,
-                style = Stroke(width = 6.8.dp.toPx()),
-            )
-            // 2. 中层柔光过渡彩环
-            val r2 = (orbRadius + 3.0.dp.toPx() + expand * 0.55f).coerceAtMost(maxOuter - 2.6.dp.toPx())
-            drawCircle(
-                brush = pastelSweep(midAlpha),
-                radius = r2,
-                center = center,
-                style = Stroke(width = 4.6.dp.toPx()),
-            )
-            // 3. 紧贴墨黑球缘的细腻流光亮边
-            drawCircle(
-                brush = pastelSweep(rimAlpha),
-                radius = orbRadius + 0.9.dp.toPx(),
-                center = center,
-                style = Stroke(width = 1.6.dp.toPx()),
-            )
+        // 2. 圆形包络裁剪的正交暖橘矩阵点阵（由内向外点径渐缩 + 柔焦双层微晕 + 环形扩散波纹）
+        val step = 3.5.dp.toPx()
+        val gridHalf = ceil(activeOuter / step).toInt()
+        val radialSpan = (activeOuter - orbRadius).coerceAtLeast(1f)
+        val minDotDist = orbRadius + 0.6.dp.toPx()
+        val maxDotRadius = 1.16.dp.toPx()
+        val minDotRadius = 0.32.dp.toPx()
+        val innerColor = Color(0xFFFF7614)
+        val outerColor = Color(0xFFFFB468)
+
+        for (ix in -gridHalf..gridHalf) {
+            val dx = ix * step
+            for (iy in -gridHalf..gridHalf) {
+                val dy = iy * step
+                val dist = hypot(dx, dy)
+                if (dist <= minDotDist || dist >= activeOuter) continue
+
+                val t = ((dist - orbRadius) / radialSpan).coerceIn(0f, 1f)
+                val radialFade = (1f - t).pow(1.45f)
+                val wave = 0.5f + 0.5f * cos(((t * 1.35f - diffusionPhase) * 2f * PI).toFloat())
+                val dotRadius = (maxDotRadius * (1f - 0.54f * t) * (0.86f + 0.24f * wave + 0.20f * dampedAudio))
+                    .coerceAtLeast(minDotRadius)
+                val dotAlpha = (radialFade * (0.36f + 0.36f * wave + 0.24f * dampedAudio)).coerceIn(0f, 0.82f)
+                if (dotAlpha < 0.025f) continue
+
+                val dotColor = lerp(innerColor, outerColor, t)
+                val pos = Offset(cx + dx, cy + dy)
+
+                // 外圈虚化微芒，赋予每个矩阵点柔焦散景感
+                drawCircle(
+                    color = dotColor.copy(alpha = dotAlpha * 0.28f),
+                    radius = dotRadius * 1.95f,
+                    center = pos,
+                )
+                // 核心矩阵圆点
+                drawCircle(
+                    color = dotColor.copy(alpha = dotAlpha),
+                    radius = dotRadius,
+                    center = pos,
+                )
+            }
         }
+
+        // 3. 紧贴墨黑球缘的一圈细腻暖橘微光描边，干净衔接球体与外扩点阵
+        val rimAlpha = 0.38f + 0.14f * breath + 0.18f * dampedAudio
+        drawCircle(
+            color = Color(0xFFFF8A2B).copy(alpha = rimAlpha),
+            radius = orbRadius + 0.65.dp.toPx(),
+            center = center,
+            style = Stroke(width = 1.25.dp.toPx()),
+        )
     }
 }
 

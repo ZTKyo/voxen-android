@@ -2,6 +2,7 @@ package com.voxen.app.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -207,23 +209,40 @@ fun VoxenSegmentedBar(
     ) {
         items.forEachIndexed { index, label ->
             val selected = index == selectedIndex
+            val interaction = remember { MutableInteractionSource() }
+            val pressed by interaction.collectIsPressedAsState()
+            val pressScale by animateFloatAsState(
+                targetValue = if (pressed) 0.96f else 1f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+                label = "segScale",
+            )
             val bg by animateColorAsState(
                 targetValue = if (selected) palette.surface else Color.Transparent,
-                animationSpec = tween(180),
+                animationSpec = tween(200),
                 label = "segBg",
+            )
+            val fg by animateColorAsState(
+                targetValue = if (selected) palette.inkPrimary else palette.inkSecondary,
+                animationSpec = tween(200),
+                label = "segFg",
             )
             Box(
                 modifier = Modifier
                     .weight(1f)
+                    .scale(pressScale)
                     .height(36.dp)
                     .clip(CircleShape)
                     .background(bg)
-                    .clickable { onSelect(index) },
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = { onSelect(index) },
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = label,
-                    color = if (selected) palette.inkPrimary else palette.inkSecondary,
+                    color = fg,
                     fontSize = 13.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
@@ -353,8 +372,18 @@ fun VoxenMinimalToggle(checked: Boolean) {
     val palette = VoxenPalette.current
     val trackColor by animateColorAsState(
         targetValue = if (checked) palette.accentFill else palette.surfacePressed,
-        animationSpec = tween(180),
+        animationSpec = tween(200),
         label = "toggleTrack",
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) palette.onAccentFill else palette.surface,
+        animationSpec = tween(200),
+        label = "toggleThumbColor",
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 20.dp else 0.dp,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "toggleThumbOffset",
     )
     Box(
         modifier = Modifier
@@ -362,13 +391,14 @@ fun VoxenMinimalToggle(checked: Boolean) {
             .clip(CircleShape)
             .background(trackColor)
             .padding(3.dp),
-        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+        contentAlignment = Alignment.CenterStart,
     ) {
         Box(
             modifier = Modifier
+                .offset(x = thumbOffset)
                 .size(20.dp)
                 .clip(CircleShape)
-                .background(if (checked) palette.onAccentFill else palette.surface),
+                .background(thumbColor),
         )
     }
 }

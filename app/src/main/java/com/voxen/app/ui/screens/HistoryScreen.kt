@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -209,7 +212,14 @@ private fun HistoryItemCard(
     }
 
     VoxenCard(
-        modifier = Modifier.clickable(onClick = onToggleExpand),
+        modifier = Modifier
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+            .clickable(onClick = onToggleExpand),
         contentPadding = PaddingValues(16.dp),
     ) {
         Row(

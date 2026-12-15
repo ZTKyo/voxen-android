@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,7 +38,7 @@ import kotlin.math.roundToInt
 
 /**
  * 悬浮球窗口总控（零跳动定心几何）：
- * - 固定垂直高度 76dp 居中绘制，34dp 缩回 ↔ 44dp 弹出 ↔ 46dp 录音光晕 ↔ 46dp 等大转圈 全程圆心纹丝不动！
+ * - 固定垂直高度 78dp 居中绘制，34dp 缩回 ↔ 44dp 弹出 ↔ 46dp 暖橘点阵扩散光晕 ↔ 46dp 等大转圈 全程圆心纹丝不动！
  * - 静置 2.5 秒平滑缩回至 34dp（严格对标 Typeless 缩回比例），触碰立刻舒展。
  */
 class FloatingBallController(
@@ -57,7 +58,7 @@ class FloatingBallController(
     private val onDismissBanner: () -> Unit,
 ) {
     private val density = context.resources.displayMetrics.density
-    private val edgeMarginPx = (2 * density).roundToInt() // 宿主内已带 11dp 光晕余量，外缘贴边更贴合 Typeless 视觉比例
+    private val edgeMarginPx = 0 // 78dp 宿主在 46dp 球外自带 16dp 径向点阵光晕画布，缩回态由 edgeTuckDp 贴边 ~12dp
     private val keyboardGapPx = (8 * density).roundToInt()
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val lifecycleOwner = OverlayLifecycleOwner()
@@ -76,6 +77,7 @@ class FloatingBallController(
     private var dragStartX = 0
     private var dragStartY = 0
     private var snapAnimator: ValueAnimator? = null
+    private var ySlideAnimator: ValueAnimator? = null
     private var shrinkTimerJob: Job? = null
     private var menuDismissJob: Job? = null
     private var menuClosedAtMs = 0L
@@ -156,17 +158,39 @@ class FloatingBallController(
     fun show(keyboardTopPx: Int) {
         lastKeyboardTopPx = keyboardTopPx
         val root = orbRoot ?: return
-        orbParams.x = dockedMarginX()
-        orbParams.y = computeTargetY(orbParams.height)
+        val targetY = computeTargetY(orbParams.height)
         if (!orbAttached) {
+            snapAnimator?.cancel()
+            ySlideAnimator?.cancel()
+            orbParams.x = dockedMarginX()
+            orbParams.y = targetY
+            root.alpha = 0f
+            root.scaleX = 0.84f
+            root.scaleY = 0.84f
             runCatching {
                 windowManager.addView(root, orbParams)
                 orbAttached = true
+                root.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(190L)
+                    .setInterpolator(OvershootInterpolator(1.05f))
+                    .start()
             }
+            // 仅在悬浮球从隐藏首次弹出时舒展至 44dp，避免后续输入焦点刷新反复惊醒已缩回的小球
+            wakeFromShrink()
         } else {
-            updateLayoutSafely(root, orbParams)
+            // 已挂载状态下：仅当软键盘位置变化导致 Y 偏移时才平滑滑移避让，绝不瞬移或惊醒缩回态
+            val targetX = dockedMarginX()
+            if (snapAnimator?.isRunning != true && orbParams.x != targetX) {
+                orbParams.x = targetX
+                updateLayoutSafely(root, orbParams)
+            }
+            if (kotlin.math.abs(orbParams.y - targetY) > 2) {
+                animateVerticalPosition(root, targetY)
+            }
         }
-        wakeFromShrink()
         val currentBanner = pipelineState.value.banner
         if (currentBanner != null) {
             if (bannerView == null || activeBanner != currentBanner) {
@@ -179,11 +203,30 @@ class FloatingBallController(
         }
     }
 
+    private fun animateVerticalPosition(root: View, targetY: Int) {
+        ySlideAnimator?.cancel()
+        val startY = orbParams.y
+        if (kotlin.math.abs(targetY - startY) <= 2) return
+        ySlideAnimator = ValueAnimator.ofInt(startY, targetY).apply {
+            duration = 210L
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { anim ->
+                orbParams.y = anim.animatedValue as Int
+                updateLayoutSafely(root, orbParams)
+                repositionAuxOverlays()
+            }
+            start()
+        }
+    }
+
     fun hide() {
         dismissModeMenu()
         hideBanner()
         cancelShrink()
+        snapAnimator?.cancel()
+        ySlideAnimator?.cancel()
         val root = orbRoot ?: return
+        root.animate().cancel()
         if (!orbAttached) return
         removeSafely(root)
         orbAttached = false
@@ -194,6 +237,7 @@ class FloatingBallController(
         val root = orbRoot ?: return
         if (!orbAttached) return
         snapAnimator?.cancel()
+        ySlideAnimator?.cancel()
         orbParams.x = dockedMarginX()
         orbParams.y = computeTargetY(orbParams.height)
         updateLayoutSafely(root, orbParams)
@@ -203,6 +247,7 @@ class FloatingBallController(
     fun destroy() {
         observersJob?.cancel()
         snapAnimator?.cancel()
+        ySlideAnimator?.cancel()
         hide()
         lifecycleOwner.destroy()
         orbRoot = null
@@ -260,6 +305,7 @@ class FloatingBallController(
 
     private fun handleDragStart() {
         snapAnimator?.cancel()
+        ySlideAnimator?.cancel()
         dismissModeMenu()
         val root = orbRoot ?: return
         if (dockedRight) {
@@ -282,15 +328,23 @@ class FloatingBallController(
         repositionAuxOverlays()
     }
 
-    private fun handleDragEnd() {
+    private fun handleDragEnd(velocityX: Float) {
         val root = orbRoot ?: return
         val sw = screenWidth()
         val w = root.width.takeIf { it > 0 } ?: orbParams.width
-        val snapRight = (orbParams.x + w / 2) >= (sw / 2)
+        // 支持轻甩惯性跨屏贴边：横向甩动速度超过阈值即顺应甩动方向吸附，否则按中线就近吸附
+        val flingThreshold = FLING_VELOCITY_DP * density
+        val snapRight = when {
+            velocityX > flingThreshold -> true
+            velocityX < -flingThreshold -> false
+            else -> (orbParams.x + w / 2) >= (sw / 2)
+        }
         val targetX = if (snapRight) sw - w - edgeMarginPx - endInset() else edgeMarginPx + startInset()
+        val distanceRatio = (kotlin.math.abs(targetX - orbParams.x).toFloat() / sw.coerceAtLeast(1)).coerceIn(0.15f, 1f)
+        val durationMs = (190L + (130L * distanceRatio).toLong()).coerceIn(190L, 320L)
         snapAnimator = ValueAnimator.ofInt(orbParams.x, targetX).apply {
-            duration = 250L
-            interpolator = OvershootInterpolator(0.85f)
+            duration = durationMs
+            interpolator = OvershootInterpolator(0.75f)
             addUpdateListener { anim ->
                 orbParams.x = anim.animatedValue as Int
                 updateLayoutSafely(root, orbParams)
@@ -337,10 +391,12 @@ class FloatingBallController(
             }
         }
         lifecycleOwner.attachTo(view)
+        view.alpha = 0f
+        view.scaleX = 0.94f
+        view.scaleY = 0.94f
         val params = createBaseParams().apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             y = (orbParams.y - (68 * density).roundToInt()).coerceAtLeast(topInset())
-            alpha = 0f
         }
         view.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
@@ -348,8 +404,14 @@ class FloatingBallController(
                 v.removeOnLayoutChangeListener(this)
                 if (v !== bannerView) return
                 params.y = (orbParams.y - v.height - (4 * density).roundToInt()).coerceAtLeast(topInset())
-                params.alpha = 1f
                 updateLayoutSafely(v, params)
+                v.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(165L)
+                    .setInterpolator(DecelerateInterpolator(1.5f))
+                    .start()
             }
         })
         runCatching {
@@ -400,6 +462,9 @@ class FloatingBallController(
             }
         }
         lifecycleOwner.attachTo(view)
+        view.alpha = 0f
+        view.scaleX = 0.93f
+        view.scaleY = 0.93f
         view.setOnTouchListener { _, ev ->
             if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
                 menuClosedAtMs = SystemClock.uptimeMillis()
@@ -409,18 +474,24 @@ class FloatingBallController(
         }
         val params = createBaseParams(watchOutside = true).apply {
             gravity = Gravity.TOP or if (dockedRight) Gravity.END else Gravity.START
-            x = dockedMarginX() + (8 * density).roundToInt()
+            x = dockedMarginX() + (12 * density).roundToInt()
             y = orbParams.y
-            alpha = 0f
         }
         view.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
                 if (v.height <= 0) return
                 v.removeOnLayoutChangeListener(this)
+                if (v !== modeMenuView) return
                 val above = orbParams.y - v.height - (4 * density).roundToInt()
                 params.y = if (above > topInset()) above else orbParams.y + orbParams.height
-                params.alpha = 1f
                 updateLayoutSafely(v, params)
+                v.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(165L)
+                    .setInterpolator(DecelerateInterpolator(1.5f))
+                    .start()
             }
         })
         runCatching {
@@ -471,14 +542,14 @@ class FloatingBallController(
 
     private fun dockedMarginX(): Int = edgeMarginPx + if (dockedRight) endInset() else startInset()
 
-    // 整理态不再拉成长条，只有录音态因内侧 28dp 取消钮略扩宽至 108dp
+    // 整理态不再拉成长条，只有录音态因内侧 28dp 取消钮略扩宽至 118dp（匹配 78dp 点阵光晕宿主）
     private fun windowWidthPx(phase: OrbPhase): Int = when (phase) {
-        OrbPhase.RECORDING -> (108 * density).roundToInt()
-        else -> (72 * density).roundToInt()
+        OrbPhase.RECORDING -> (118 * density).roundToInt()
+        else -> (78 * density).roundToInt()
     }
 
-    // 恒定 72dp 高度，确保 34dp ↔ 44dp ↔ 46dp 全部围绕同一圆心缩放，零垂直抖动
-    private fun windowHeightPx(): Int = (72 * density).roundToInt()
+    // 恒定 78dp 高度，确保 34dp ↔ 44dp ↔ 46dp 全部围绕同一圆心缩放，点阵光晕零裁切、零垂直抖动
+    private fun windowHeightPx(): Int = (78 * density).roundToInt()
 
     private fun createBaseParams(watchOutside: Boolean = false): WindowManager.LayoutParams =
         WindowManager.LayoutParams(
@@ -539,5 +610,6 @@ class FloatingBallController(
         private const val MENU_AUTO_CLOSE_MS = 6_500L
         private const val OUTSIDE_TAP_GRACE_MS = 350L
         private const val SHRINK_WINDOW_DELAY_MS = 220L
+        private const val FLING_VELOCITY_DP = 520f
     }
 }

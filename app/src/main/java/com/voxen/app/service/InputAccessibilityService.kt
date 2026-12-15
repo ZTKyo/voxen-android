@@ -153,6 +153,7 @@ class InputAccessibilityService : AccessibilityService() {
         editorPackage = pkg
         editorHint = info.hintText?.toString().orEmpty()
         focusedInsideOwnApp = (pkg == packageName)
+        viewFocusedPassword = false
         val blockSensitive = VoxenApp.instanceOrNull?.container?.settingsRepository?.settings?.value?.blockSensitiveApps ?: true
         editorSensitive = isSensitiveInputType(info.inputType) || (blockSensitive && isSensitivePackage(pkg))
         refreshImeWindowState()
@@ -162,6 +163,7 @@ class InputAccessibilityService : AccessibilityService() {
     private fun handleFinishInput() {
         editorActive = false
         editorSensitive = false
+        viewFocusedPassword = false
         editorHint = ""
         refreshImeWindowState()
         publishState()

@@ -991,7 +991,7 @@ private fun InteractionAndPrivacyTab(
         )
         VoxenSwitchRow(
             title = "边说边出字（输入框原地流式输入）",
-            subtitle = "使用本机离线 SenseVoice、豆包流式 2.0 或百炼真流式时，说话同时直接在光标处实时上字并差量润色",
+            subtitle = "使用本机离线 X-ASR / SenseVoice、豆包流式 2.0 或百炼真流式时，说话同时直接在光标处实时上字并差量润色",
             checked = settings.liveStreamingInput,
             onCheckedChange = { v -> scope.launch { settingsRepository.update { it.copy(liveStreamingInput = v) } } },
         )

@@ -31,7 +31,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface LocalModelState {
@@ -71,8 +73,7 @@ class OnDeviceSenseVoiceEngine(context: Context) {
     private val decodeLock = Any()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile
-    private var downloadJob: Job? = null
+    private val downloadJobs = ConcurrentHashMap<LocalModelTier, Job>()
 
     @Volatile
     private var senseVoiceRecognizer: OfflineRecognizer? = null
@@ -179,10 +180,10 @@ class OnDeviceSenseVoiceEngine(context: Context) {
         transcribePcm16(bytes, tier, language)
     }
 
-    /** 在应用级后台协程下载指定档位离线模型，切换页面或锁屏不会中断 */
+    /** 在应用级后台协程下载指定档位离线模型（两档互不阻塞），切换页面或锁屏不会中断 */
     fun startDownloadInBackground(tier: LocalModelTier) {
-        if (downloadJob?.isActive == true || stateFor(tier) is LocalModelState.Downloading) return
-        downloadJob = backgroundScope.launch {
+        if (downloadJobs[tier]?.isActive == true || stateFor(tier) is LocalModelState.Downloading) return
+        downloadJobs[tier] = backgroundScope.launch {
             downloadModel(tier)
         }
     }
@@ -577,9 +578,11 @@ class OnDeviceSenseVoiceEngine(context: Context) {
                 }
             }
             try {
-                future.get()
+                future.get(12L, TimeUnit.SECONDS)
+            } catch (_: Throwable) {
+                lastEmitted
             } finally {
-                executor.shutdown()
+                executor.shutdownNow()
             }
         }
 

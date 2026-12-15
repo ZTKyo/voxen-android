@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -127,12 +128,12 @@ class FloatingAssistantService : Service() {
         controller.create()
         ballController = controller
 
-        // 实时联动无障碍输入状态与用户显隐偏好
+        // 实时联动无障碍输入状态与用户显隐偏好（对衍生流去重，避免 30fps 录音音量帧高频触发悬浮窗重绘）
         scope.launch {
             combine(
                 InputAccessibilityService.focusState,
-                pipeline.uiState.map { it.isBusy || it.banner != null },
-                container.settingsRepository.settings.map { it.showOnlyWhenInputFocused },
+                pipeline.uiState.map { it.isBusy || it.banner != null }.distinctUntilChanged(),
+                container.settingsRepository.settings.map { it.showOnlyWhenInputFocused }.distinctUntilChanged(),
             ) { focus, pinnedByActivity, onlyOnInput ->
                 Triple(focus, pinnedByActivity, onlyOnInput)
             }.collect { (focus, pinnedByActivity, onlyOnInput) ->
