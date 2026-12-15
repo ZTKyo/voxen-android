@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Voxen</string>
+    <string name="accessibility_service_label">Voxen 语音输入助手</string>
+    <string name="accessibility_service_summary">检测输入框激活状态并将语音转写填入光标位置</string>
+    <string name="accessibility_service_description">Voxen 仅使用无障碍能力感知您是否点击了输入框（自动显示/隐藏悬浮球），并在语音转写完成后将文字直接填入当前光标位置。Voxen 不监听您的日常打字、不读取密码框内容，也不会上传无关界面数据。</string>
+</resources>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    最小权限无障碍配置：
+    - 仅订阅窗口变化与窗口状态变化（获取软键盘高度以避让悬浮球），
+      彻底不订阅 typeViewTextChanged 和 typeWindowContentChanged，
+      杜绝监控用户日常打字与高频跨进程唤醒，更省电且更隐私。
+    - 声明 flagInputMethodEditor，在 Android 13–16 (小米 14 HyperOS 3) 上通过
+      onCreateInputMethod() 精准获知输入框聚焦/离开，并零剪贴板向光标直填文本。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowsChanged|typeWindowStateChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagInputMethodEditor"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="80"
+    android:summary="@string/accessibility_service_summary" />
