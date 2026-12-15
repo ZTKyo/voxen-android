@@ -14,6 +14,7 @@ import com.voxen.app.engine.OnDeviceSenseVoiceEngine
 import com.voxen.app.engine.OpenAiBatchAsrEngine
 import com.voxen.app.engine.OutputGuard
 import com.voxen.app.engine.RealtimeProtocolCodec
+import com.voxen.app.service.StreamingTextDiff
 import com.voxen.app.service.TextSplice
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -239,5 +240,30 @@ class VoxenCoreUnitTests {
 
         val speech = listOf(0.002f, 0.002f, 0.003f, 0.045f, 0.082f, 0.064f, 0.051f, 0.003f)
         assertTrue(SpeechActivityDetector.containsSpeech(speech))
+    }
+
+    @Test
+    fun streamingTextDiff_handlesAppendCorrectionZeroOpAndCancelErase() {
+        // 1. 增量追加：只追加尾部，0 删除
+        val op1 = StreamingTextDiff.compute("今天天气", "今天天气真不错")
+        assertEquals(0, op1.deleteCount)
+        assertEquals("", op1.expectedTail)
+        assertEquals("真不错", op1.appendText)
+
+        // 2. 语音改口/润色替换：仅删除变化尾部并写入新尾段
+        val op2 = StreamingTextDiff.compute("今天天气真不错", "今天天气特别好。")
+        assertEquals(3, op2.deleteCount)
+        assertEquals("真不错", op2.expectedTail)
+        assertEquals("特别好。", op2.appendText)
+
+        // 3. 最终成稿与流式草稿一致：0ms 无操作零闪烁
+        val op3 = StreamingTextDiff.compute("明天上午十点开会。", "明天上午十点开会。")
+        assertTrue(op3.isNoOp)
+
+        // 4. 取消录音：完整擦除本次草稿
+        val op4 = StreamingTextDiff.compute("说到一半取消", "")
+        assertEquals(6, op4.deleteCount)
+        assertEquals("说到一半取消", op4.expectedTail)
+        assertEquals("", op4.appendText)
     }
 }

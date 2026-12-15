@@ -334,6 +334,46 @@ class InputAccessibilityService : AccessibilityService() {
         }
 
         /**
+         * 方案 A 实时流式差量更新（Android 13–16 原生零剪贴板原地修改）：
+         * 仅在删除前校验光标紧邻文本与待删草稿尾段一致，绝不误删用户原有文字！
+         */
+        fun applyLiveDiffAtCursor(
+            deleteBeforeCursor: Int,
+            expectedTailToDelete: String,
+            appendText: String,
+        ): Boolean {
+            if (deleteBeforeCursor == 0 && appendText.isEmpty()) return true
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+            val svc = instance ?: return false
+            return runCatching {
+                val im = svc.inputMethod ?: return false
+                if (!im.currentInputStarted) return false
+                val info = im.currentInputEditorInfo ?: return false
+                if (isSensitiveInputType(info.inputType)) return false
+                if (info.packageName == svc.packageName && !VoxenApp.inAppTestBoxFocused) return false
+                val conn = im.currentInputConnection ?: return false
+
+                if (deleteBeforeCursor > 0) {
+                    // 安全守卫：核对光标前尾段确实是 Voxen 刚刚吐出的草稿；若用户手动挪动了光标则安全停更
+                    val sur = runCatching { conn.getSurroundingText(deleteBeforeCursor + 4, 0, 0) }.getOrNull()
+                    if (sur != null) {
+                        val raw = sur.text?.toString().orEmpty()
+                        val selStart = sur.selectionStart.coerceIn(0, raw.length)
+                        val before = raw.substring(0, selStart)
+                        if (expectedTailToDelete.isNotEmpty() && !before.endsWith(expectedTailToDelete)) {
+                            return false
+                        }
+                    }
+                    conn.deleteSurroundingText(deleteBeforeCursor, 0)
+                }
+                if (appendText.isNotEmpty()) {
+                    conn.commitText(appendText, 1, null)
+                }
+                true
+            }.getOrDefault(false)
+        }
+
+        /**
          * 查找当前可编辑焦点节点（三级兼容：标准 FOCUS_INPUT → 活跃窗口焦点子树 → 富文本兜底）。
          * 调用方负责 recycle。
          */

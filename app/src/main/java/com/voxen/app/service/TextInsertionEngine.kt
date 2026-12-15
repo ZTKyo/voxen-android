@@ -62,6 +62,41 @@ object TextSplice {
 }
 
 /**
+ * 方案 A 实时流式差量计算器（纯函数，JVM 可单测）：
+ * 计算「上次已上屏草稿」与「本次新识别/润色文本」的最长公共前缀，仅删除尾部变化字并追加新尾段，
+ * 既丝滑无闪烁，又严格保证删除字数绝不超过 Voxen 自己写入的草稿长度。
+ */
+object StreamingTextDiff {
+    data class EditOp(
+        val deleteCount: Int,
+        val expectedTail: String,
+        val appendText: String,
+    ) {
+        val isNoOp: Boolean get() = deleteCount == 0 && appendText.isEmpty()
+    }
+
+    fun compute(previousCommitted: String, nextFullText: String): EditOp {
+        val maxPrefix = minOf(previousCommitted.length, nextFullText.length)
+        var lcp = 0
+        while (lcp < maxPrefix && previousCommitted[lcp] == nextFullText[lcp]) {
+            lcp++
+        }
+        // 避免切在 UTF-16 代理对（Emoji 等）中间
+        if (lcp > 0 && Character.isHighSurrogate(previousCommitted[lcp - 1])) {
+            lcp--
+        }
+        val deleteCount = previousCommitted.length - lcp
+        val expectedTail = if (deleteCount > 0) previousCommitted.substring(lcp) else ""
+        val appendText = if (lcp < nextFullText.length) nextFullText.substring(lcp) else ""
+        return EditOp(
+            deleteCount = deleteCount,
+            expectedTail = expectedTail,
+            appendText = appendText,
+        )
+    }
+}
+
+/**
  * 四级光标文本填入引擎：
  * 1. Android 13+ 无障碍 InputConnection.commitText（主力，零剪贴板、光标精确）
  * 2. 空原生输入框直接 ACTION_SET_TEXT（零剪贴板）
@@ -131,6 +166,69 @@ class TextInsertionEngine(context: Context) {
 
     fun copyToClipboard(text: String) {
         clipboard.setPrimaryClip(ClipData.newPlainText("Voxen", text))
+    }
+
+    /**
+     * 方案 A 录音中途原地差量上字：仅通过零剪贴板 AccessibilityInputConnection 更新，
+     * 返回 true 表示应用成功（调用方更新 liveCommittedText），false 表示该输入框暂不支持实时差量。
+     */
+    fun applyLiveStreamingUpdate(
+        previousCommitted: String,
+        nextRawText: String,
+        surrounding: SurroundingContext,
+    ): String? {
+        if (InputAccessibilityService.isCurrentFieldSensitive()) return null
+        val target = if (nextRawText.isEmpty()) "" else TextSplice.fitSpacing(surrounding.textBeforeCursor, nextRawText)
+        val op = StreamingTextDiff.compute(previousCommitted, target)
+        if (op.isNoOp) return target
+        val ok = InputAccessibilityService.applyLiveDiffAtCursor(
+            deleteBeforeCursor = op.deleteCount,
+            expectedTailToDelete = op.expectedTail,
+            appendText = op.appendText,
+        )
+        return if (ok) target else null
+    }
+
+    /**
+     * 方案 A 最终成稿落字：
+     * - 若录音期间已有实时草稿在输入框中，优先差量替换为最终文本（若与草稿相同则 0ms 零闪烁直接完成！）；
+     * - 若未曾上过草稿或差量失败（如用户中途切出输入框），自动回退到标准四级填入引擎。
+     */
+    fun finalizeAfterLiveStreaming(
+        previousCommitted: String,
+        finalText: String,
+        surrounding: SurroundingContext,
+        neverUseClipboard: Boolean,
+    ): Result {
+        if (finalText.isBlank()) {
+            if (previousCommitted.isNotEmpty()) {
+                InputAccessibilityService.applyLiveDiffAtCursor(
+                    deleteBeforeCursor = previousCommitted.length,
+                    expectedTailToDelete = previousCommitted,
+                    appendText = "",
+                )
+            }
+            return Result.INSERTED
+        }
+        if (InputAccessibilityService.isCurrentFieldSensitive()) return Result.BLOCKED_SENSITIVE
+
+        if (previousCommitted.isNotEmpty()) {
+            val target = TextSplice.fitSpacing(surrounding.textBeforeCursor, finalText)
+            val op = StreamingTextDiff.compute(previousCommitted, target)
+            if (op.isNoOp) return Result.INSERTED
+            val replaced = InputAccessibilityService.applyLiveDiffAtCursor(
+                deleteBeforeCursor = op.deleteCount,
+                expectedTailToDelete = op.expectedTail,
+                appendText = op.appendText,
+            )
+            if (replaced) return Result.INSERTED
+        }
+
+        return insert(
+            text = finalText,
+            surrounding = surrounding,
+            neverUseClipboard = neverUseClipboard,
+        )
     }
 
     private fun isConfidentlyEmpty(node: AccessibilityNodeInfo): Boolean {

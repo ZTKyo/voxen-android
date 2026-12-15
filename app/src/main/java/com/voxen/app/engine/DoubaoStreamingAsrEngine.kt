@@ -199,6 +199,7 @@ class DoubaoStreamingAsrSession(
     private val config: AsrConfig,
     private val vocabulary: List<String>,
     private val enableSmoothDdc: Boolean = true,
+    private val onPartialText: ((String) -> Unit)? = null,
 ) : StreamingAsrSession {
 
     private val lock = Any()
@@ -310,11 +311,20 @@ class DoubaoStreamingAsrSession(
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             when (val frame = DoubaoBinaryCodec.parseServerFrame(bytes.toByteArray())) {
                 is DoubaoBinaryCodec.ParsedServerFrame.Result -> {
-                    synchronized(lock) {
-                        if (frame.text.isNotBlank()) latestText = frame.text
+                    val updated: String? = synchronized(lock) {
+                        if (frame.text.isNotBlank() && frame.text != latestText) {
+                            latestText = frame.text
+                            frame.text
+                        } else {
+                            null
+                        }
+                    }
+                    if (updated != null && !frame.isFinal) {
+                        runCatching { onPartialText?.invoke(updated) }
                     }
                     if (frame.isFinal && !completion.isCompleted) {
-                        completion.complete(latestText)
+                        val finalOut = synchronized(lock) { latestText }
+                        completion.complete(finalOut)
                     }
                 }
                 is DoubaoBinaryCodec.ParsedServerFrame.Error -> {

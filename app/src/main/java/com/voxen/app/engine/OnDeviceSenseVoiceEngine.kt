@@ -49,6 +49,7 @@ class OnDeviceSenseVoiceEngine(context: Context) {
     private val tokensFile = File(modelDir, "tokens.txt")
 
     private val lock = Any()
+    private val decodeLock = Any()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var downloadJob: Job? = null
@@ -170,15 +171,17 @@ class OnDeviceSenseVoiceEngine(context: Context) {
 
     private fun decodeSamples(samples: FloatArray, language: String): String {
         if (samples.isEmpty()) return ""
-        val rec = ensureRecognizer(language)
-        val stream = rec.createStream()
-        return try {
-            stream.acceptWaveform(samples, WavCodec.SAMPLE_RATE_16K)
-            rec.decode(stream)
-            val raw = rec.getResult(stream).text
-            cleanSenseVoiceTags(raw)
-        } finally {
-            stream.release()
+        return synchronized(decodeLock) {
+            val rec = ensureRecognizer(language)
+            val stream = rec.createStream()
+            try {
+                stream.acceptWaveform(samples, WavCodec.SAMPLE_RATE_16K)
+                rec.decode(stream)
+                val raw = rec.getResult(stream).text
+                cleanSenseVoiceTags(raw)
+            } finally {
+                stream.release()
+            }
         }
     }
 

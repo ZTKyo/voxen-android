@@ -45,6 +45,19 @@ class AudioCaptureEngine(private val context: Context) {
 
     fun isRecording(): Boolean = activeSession != null
 
+    /**
+     * 线程安全地获取当前录音的累计内存 PCM 副本（供本地离线 SenseVoice 边说边出字实时预览）。
+     * 若未启用内存镜像或超长则返回 null。
+     */
+    fun snapshotInMemoryPcm(): ByteArray? {
+        val session = activeSession ?: return null
+        if (!session.running || session.memOverflow) return null
+        val mem = session.memPcm ?: return null
+        return synchronized(session.memLock) {
+            if (session.memOverflow || mem.size() <= 0) null else mem.toByteArray()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun start(
@@ -121,10 +134,12 @@ class AudioCaptureEngine(private val context: Context) {
                             }
                             fos.write(chunk, 0, read)
                             session.memPcm?.let { mem ->
-                                if (mem.size() + read <= MAX_IN_MEMORY_PCM_BYTES) {
-                                    mem.write(chunk, 0, read)
-                                } else {
-                                    session.memOverflow = true
+                                synchronized(session.memLock) {
+                                    if (!session.memOverflow && mem.size() + read <= MAX_IN_MEMORY_PCM_BYTES) {
+                                        mem.write(chunk, 0, read)
+                                    } else {
+                                        session.memOverflow = true
+                                    }
                                 }
                             }
                             session.pcmBytesWritten += read
@@ -198,7 +213,9 @@ class AudioCaptureEngine(private val context: Context) {
                     val durationMs = (session.pcmBytesWritten * 1000L) /
                         (WavCodec.SAMPLE_RATE_16K * WavCodec.BYTES_PER_SAMPLE)
                     val hasSpeech = SpeechActivityDetector.containsSpeech(session.frameRms)
-                    val inMem = if (!session.memOverflow) session.memPcm?.toByteArray() else null
+                    val inMem = synchronized(session.memLock) {
+                        if (!session.memOverflow) session.memPcm?.toByteArray() else null
+                    }
                     StopOutcome.Completed(
                         CaptureResult(
                             wavFile = session.wavFile,
@@ -241,6 +258,7 @@ class AudioCaptureEngine(private val context: Context) {
         val wavFile: File,
         val startedAtMs: Long,
         val memPcm: ByteArrayOutputStream?,
+        val memLock: Any = Any(),
         @Volatile var memOverflow: Boolean = false,
         @Volatile var running: Boolean = true,
         @Volatile var stopping: Boolean = false,

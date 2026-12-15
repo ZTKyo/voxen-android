@@ -131,6 +131,8 @@ data class AppSettings(
     val replacements: List<ReplacementRule> = emptyList(),
     val assistantEnabled: Boolean = false,
     val showOnlyWhenInputFocused: Boolean = true,
+    /** 方案 A：边说边在当前输入框光标处实时差量上字（支持豆包/百炼/OpenAI 流式及本地离线 SenseVoice） */
+    val liveStreamingInput: Boolean = true,
     val hapticFeedback: Boolean = true,
     val keepScreenOnWhileRecording: Boolean = true,
     val neverUseClipboard: Boolean = false,

@@ -70,6 +70,7 @@ class FloatingBallController(
     private var orbRoot: DraggableOverlayContainer? = null
     private var orbAttached = false
     private var bannerView: ComposeView? = null
+    private var activeBanner: RecoveryBanner? = null
     private var modeMenuView: ComposeView? = null
 
     private var dragStartX = 0
@@ -166,7 +167,16 @@ class FloatingBallController(
             updateLayoutSafely(root, orbParams)
         }
         wakeFromShrink()
-        pipelineState.value.banner?.let { showOrUpdateBanner(it) }
+        val currentBanner = pipelineState.value.banner
+        if (currentBanner != null) {
+            if (bannerView == null || activeBanner != currentBanner) {
+                showOrUpdateBanner(currentBanner)
+            } else {
+                repositionAuxOverlays()
+            }
+        } else {
+            hideBanner()
+        }
     }
 
     fun hide() {
@@ -305,14 +315,24 @@ class FloatingBallController(
 
     private fun showOrUpdateBanner(banner: RecoveryBanner) {
         hideBanner()
-        val view = ComposeView(context).apply {
+        lateinit var view: ComposeView
+        view = ComposeView(context).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
             setContent {
                 FloatingRecoveryBannerCard(
                     banner = banner,
-                    onCopy = onCopyText,
-                    onRetry = onRetryRecord,
-                    onDismiss = onDismissBanner,
+                    onCopy = { text ->
+                        removeBannerInstance(view)
+                        onCopyText(text)
+                    },
+                    onRetry = { id ->
+                        removeBannerInstance(view)
+                        onRetryRecord(id)
+                    },
+                    onDismiss = {
+                        removeBannerInstance(view)
+                        onDismissBanner()
+                    },
                 )
             }
         }
@@ -326,6 +346,7 @@ class FloatingBallController(
             override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
                 if (v.height <= 0) return
                 v.removeOnLayoutChangeListener(this)
+                if (v !== bannerView) return
                 params.y = (orbParams.y - v.height - (4 * density).roundToInt()).coerceAtLeast(topInset())
                 params.alpha = 1f
                 updateLayoutSafely(v, params)
@@ -334,12 +355,22 @@ class FloatingBallController(
         runCatching {
             windowManager.addView(view, params)
             bannerView = view
+            activeBanner = banner
+        }
+    }
+
+    private fun removeBannerInstance(target: View) {
+        removeSafely(target)
+        if (bannerView === target) {
+            bannerView = null
+            activeBanner = null
         }
     }
 
     private fun hideBanner() {
         bannerView?.let(::removeSafely)
         bannerView = null
+        activeBanner = null
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -469,9 +500,10 @@ class FloatingBallController(
     }
 
     private fun removeSafely(view: View) {
-        runCatching {
-            if (view.isAttachedToWindow) windowManager.removeView(view)
-        }
+        // 绝不能用 isAttachedToWindow 拦截删除！刚 addView 尚未完成首帧挂载时 isAttachedToWindow 仍为 false，
+        // 若跳过会导致横条变成永远关不掉的幽灵悬浮窗；直接 removeViewImmediate 彻底销毁。
+        runCatching { windowManager.removeViewImmediate(view) }
+            .onFailure { runCatching { windowManager.removeView(view) } }
     }
 
     private fun screenWidth(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

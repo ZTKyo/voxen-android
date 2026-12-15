@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -199,10 +200,18 @@ fun FloatingOrbContent(
                     contentAlignment = Alignment.Center,
                 ) {
                     when (state.phase) {
-                        OrbPhase.IDLE, OrbPhase.RECORDING -> {
+                        OrbPhase.IDLE -> {
                             VoxenMark(
                                 modifier = Modifier.size(markSize),
-                                color = VoxenPalette.OrbWhite.copy(alpha = if (isRecording) 0.96f else 0.94f),
+                                color = VoxenPalette.OrbWhite.copy(alpha = 0.94f),
+                            )
+                        }
+
+                        OrbPhase.RECORDING -> {
+                            // 录音态：球内丝滑 5 柱声波条实时响应人声，球外配合极淡渐变光晕，状态一目了然
+                            SmoothVoiceWaveformBars(
+                                level = state.smoothAudioGlow,
+                                modifier = Modifier.size(width = 25.dp, height = 20.dp),
                             )
                         }
 
@@ -268,14 +277,14 @@ private fun SubtleAmbientGlowRing(
         val dynamicExpand = size.minDimension * (0.045f * breath + 0.045f * dampedAudio)
         val outerRadius = (baseRadius + dynamicExpand).coerceAtMost(size.minDimension * 0.5f)
 
-        // 极淡柔和多层渐变：内圈轻雾灰银 → 中圈极淡过渡 → 外圈完全隐没
-        val peakAlpha = 0.13f + 0.04f * breath + 0.04f * dampedAudio
+        // 柔和精致多层渐变光晕：内圈淡雾灰蓝 → 中圈柔滑羽化 → 外圈完全隐没
+        val peakAlpha = 0.18f + 0.05f * breath + 0.08f * dampedAudio
         val midAlpha = peakAlpha * 0.45f
         drawCircle(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
-                    0.56f to Color(0xFF1C1C22).copy(alpha = peakAlpha),
-                    0.78f to Color(0xFF4A4A54).copy(alpha = midAlpha),
+                    0.54f to Color(0xFF23262F).copy(alpha = peakAlpha),
+                    0.78f to Color(0xFF6B7280).copy(alpha = midAlpha),
                     1.00f to Color.Transparent,
                 ),
                 center = Offset(cx, cy),
@@ -284,6 +293,61 @@ private fun SubtleAmbientGlowRing(
             radius = outerRadius,
             center = Offset(cx, cy),
         )
+    }
+}
+
+/**
+ * 丝滑 5 柱声波律动条（录音态球内视觉）：
+ * 轻点即刻从 Logo 切入柔和律动条，说话时随真实音量流畅舒张，平滑阻尼绝不刺眼抖动。
+ */
+@Composable
+private fun SmoothVoiceWaveformBars(
+    level: Float,
+    modifier: Modifier = Modifier,
+) {
+    val infinite = rememberInfiniteTransition(label = "voiceBars")
+    val wavePhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "wavePhase",
+    )
+    val smoothLevel by animateFloatAsState(
+        targetValue = level.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 110, easing = LinearEasing),
+        label = "barLevel",
+    )
+
+    Canvas(modifier = modifier) {
+        val barCount = 5
+        val barWidth = 2.7.dp.toPx()
+        val gap = (size.width - barCount * barWidth) / (barCount - 1)
+        val minBarH = 4.2.dp.toPx()
+        val maxBarH = size.height
+        val weights = floatArrayOf(0.52f, 0.82f, 1.00f, 0.82f, 0.52f)
+        val phaseOffsets = floatArrayOf(0.0f, 0.85f, 1.70f, 2.55f, 3.40f)
+        val corner = CornerRadius(barWidth / 2f, barWidth / 2f)
+
+        for (i in 0 until barCount) {
+            val ripple = (sin(wavePhase + phaseOffsets[i]) + 1f) * 0.5f // 0..1 丝滑正弦波
+            // 待说话时有轻柔呼吸起伏（确认已开麦），开口时由真实音量大幅度流畅撑开
+            val idlePart = (0.14f + 0.16f * ripple) * weights[i]
+            val voicePart = smoothLevel * (0.62f + 0.38f * ripple) * weights[i]
+            val fraction = (idlePart + voicePart).coerceIn(0.18f, 1f)
+            val barH = (minBarH + (maxBarH - minBarH) * fraction).coerceAtMost(maxBarH)
+            val left = i * (barWidth + gap)
+            val top = (size.height - barH) / 2f
+
+            drawRoundRect(
+                color = VoxenPalette.OrbWhite.copy(alpha = 0.96f),
+                topLeft = Offset(left, top),
+                size = Size(barWidth, barH),
+                cornerRadius = corner,
+            )
+        }
     }
 }
 
@@ -443,6 +507,7 @@ fun FloatingRecoveryBannerCard(
             .clip(RoundedCornerShape(18.dp))
             .background(VoxenPalette.OrbSurface)
             .border(0.75.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(18.dp))
+            .then(if (banner is RecoveryBanner.Notice) Modifier.clickable(onClick = onDismiss) else Modifier)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -485,7 +550,7 @@ fun FloatingRecoveryBannerCard(
         Spacer(Modifier.width(8.dp))
         Box(
             modifier = Modifier
-                .size(26.dp)
+                .size(32.dp)
                 .clip(CircleShape)
                 .clickable(onClick = onDismiss),
             contentAlignment = Alignment.Center,

@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -106,12 +108,23 @@ class DictationPipeline(
     private var streamingSession: StreamingAsrSession? = null
     private var activeSettings: AppSettings = AppSettings()
     private var activeMode: ProcessingMode = BuiltInModes.defaults()[1]
+    @Volatile
     private var capturedContext: SurroundingContext = SurroundingContext()
     private var recordingStartMs: Long = 0L
     private var timerJob: Job? = null
+    private var localLivePreviewJob: Job? = null
     private var processingJob: Job? = null
     private var bannerDismissJob: Job? = null
     private var flashJob: Job? = null
+
+    // 方案 A：输入框原地实时流式上字状态（全程由 liveEditMutex 串行保护，杜绝并发竞态与重复落字）
+    private val liveEditMutex = Mutex()
+    @Volatile
+    private var liveCommittedText: String = ""
+    @Volatile
+    private var liveSyncHealthy: Boolean = false
+    @Volatile
+    private var lastLiveUpdateMs: Long = 0L
 
     init {
         scope.launch {
@@ -173,6 +186,12 @@ class DictationPipeline(
 
         activeSettings = settings
         activeMode = settings.activeMode()
+        capturedContext = SurroundingContext()
+        localLivePreviewJob?.cancel()
+        localLivePreviewJob = null
+        liveCommittedText = ""
+        liveSyncHealthy = settings.liveStreamingInput
+        lastLiveUpdateMs = 0L
 
         // 后台异步预热：连接池预建 TLS + 本地模型预热 + 捕获当前上下文（全部不阻塞开麦！）
         scope.launch(Dispatchers.IO) {
@@ -189,7 +208,7 @@ class DictationPipeline(
             capturedContext = InputAccessibilityService.captureSurroundingContext()
         }
 
-        // 流式协议：开麦瞬间同步建立 WebSocket 长连接
+        // 流式协议：开麦瞬间同步建立 WebSocket 长连接并挂接实时上字回调
         streamingSession = createStreamingSessionIfNeeded(settings)
 
         val keepMemPcm = settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX
@@ -215,6 +234,7 @@ class DictationPipeline(
             } catch (e: Exception) {
                 streamingSession?.abort()
                 streamingSession = null
+                liveSyncHealthy = false
                 onDemoteMicForeground()
                 showBanner(RecoveryBanner.Notice(HttpClients.friendlyError(e), isError = true))
                 onHapticEvent(HapticKind.ERROR)
@@ -230,6 +250,12 @@ class DictationPipeline(
                 )
             }
             startElapsedTimer()
+            if (settings.liveStreamingInput &&
+                settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX &&
+                localSenseVoiceEngine.isModelReady()
+            ) {
+                startLocalLivePreviewLoop(settings)
+            }
         }
     }
 
@@ -237,6 +263,9 @@ class DictationPipeline(
         if (_uiState.value.phase != OrbPhase.RECORDING) return
         val stopTapMs = System.currentTimeMillis()
         timerJob?.cancel()
+        localLivePreviewJob?.cancel()
+        localLivePreviewJob = null
+        liveSyncHealthy = false
         onHapticEvent(HapticKind.STOP)
         _uiState.update { it.copy(phase = OrbPhase.TRANSCRIBING, smoothAudioGlow = 0f) }
 
@@ -297,6 +326,7 @@ class DictationPipeline(
                         if (outcome.result.pcmBytes < MIN_AUDIO_BYTES || !outcome.result.hasSpeech) {
                             parallelWsDeferred?.cancel()
                             wsSession?.abort()
+                            eraseLiveDraftIfAny(ctx)
                             resetToIdle()
                             showBanner(RecoveryBanner.Notice("未检测到清晰语音", isError = false), autoHideMs = 2000L)
                             return@launch
@@ -333,11 +363,16 @@ class DictationPipeline(
     fun cancelRecording() {
         if (_uiState.value.phase != OrbPhase.RECORDING) return
         timerJob?.cancel()
+        localLivePreviewJob?.cancel()
+        localLivePreviewJob = null
+        liveSyncHealthy = false
         streamingSession?.abort()
         streamingSession = null
+        val ctx = capturedContext
         onHapticEvent(HapticKind.STOP)
         _uiState.update { it.copy(phase = OrbPhase.IDLE, smoothAudioGlow = 0f, elapsedMs = 0L) }
         scope.launch {
+            eraseLiveDraftIfAny(ctx)
             val outcome = withContext(NonCancellable + Dispatchers.IO) { captureEngine.stop() }
             onDemoteMicForeground()
             if (outcome is AudioCaptureEngine.StopOutcome.Completed) {
@@ -351,10 +386,15 @@ class DictationPipeline(
         if (_uiState.value.phase != OrbPhase.TRANSCRIBING && _uiState.value.phase != OrbPhase.THINKING) return
         processingJob?.cancel()
         processingJob = null
+        localLivePreviewJob?.cancel()
+        localLivePreviewJob = null
+        liveSyncHealthy = false
         streamingSession?.abort()
         streamingSession = null
+        val ctx = capturedContext
         onHapticEvent(HapticKind.STOP)
         resetToIdle()
+        scope.launch { eraseLiveDraftIfAny(ctx) }
         showBanner(RecoveryBanner.Notice("已中止处理", isError = false), autoHideMs = 1500L)
     }
 
@@ -417,6 +457,7 @@ class DictationPipeline(
 
     fun shutdown() {
         timerJob?.cancel()
+        localLivePreviewJob?.cancel()
         processingJob?.cancel()
         bannerDismissJob?.cancel()
         flashJob?.cancel()
@@ -424,13 +465,19 @@ class DictationPipeline(
         streamingSession = null
     }
 
-    private fun createStreamingSessionIfNeeded(settings: AppSettings): StreamingAsrSession? =
-        when (settings.asr.protocol) {
+    private fun createStreamingSessionIfNeeded(settings: AppSettings): StreamingAsrSession? {
+        val partialCallback: ((String) -> Unit)? = if (settings.liveStreamingInput) {
+            { partial -> onLivePartialTranscript(partial) }
+        } else {
+            null
+        }
+        return when (settings.asr.protocol) {
             AsrProtocol.DOUBAO_STREAMING_WS -> runCatching {
                 DoubaoStreamingAsrSession(
                     config = settings.asr,
                     vocabulary = settings.vocabulary,
                     enableSmoothDdc = settings.asr.enableDoubaoSmoothDdc,
+                    onPartialText = partialCallback,
                 )
             }.getOrNull()
 
@@ -439,12 +486,83 @@ class DictationPipeline(
                 OpenAiRealtimeAsrSession(
                     config = settings.asr,
                     vocabulary = settings.vocabulary,
+                    onPartialText = partialCallback,
                 )
             }.getOrNull()
 
             AsrProtocol.LOCAL_SENSEVOICE_ONNX,
             AsrProtocol.OPENAI_COMPAT_HTTP -> null
         }
+    }
+
+    /**
+     * 方案 A：针对本机离线 SenseVoice 启动轻量滑窗预览循环，
+     * 每 650ms 在后台对累计内存 PCM 推理一次，实现“纯离线也能边说边在输入框长字”！
+     */
+    private fun startLocalLivePreviewLoop(settings: AppSettings) {
+        localLivePreviewJob?.cancel()
+        localLivePreviewJob = scope.launch(Dispatchers.Default) {
+            var lastDecodedBytes = 0
+            delay(550L)
+            while (_uiState.value.phase == OrbPhase.RECORDING && liveSyncHealthy) {
+                val pcm = captureEngine.snapshotInMemoryPcm()
+                if (pcm != null &&
+                    pcm.size - lastDecodedBytes >= LOCAL_PREVIEW_MIN_DELTA_BYTES &&
+                    pcm.size <= LOCAL_PREVIEW_MAX_BYTES
+                ) {
+                    lastDecodedBytes = pcm.size
+                    val partial = runCatching {
+                        localSenseVoiceEngine.transcribePcm16(pcm, settings.asr.language)
+                    }.getOrNull().orEmpty()
+                    if (partial.isNotBlank() && _uiState.value.phase == OrbPhase.RECORDING) {
+                        onLivePartialTranscript(partial)
+                    }
+                }
+                delay(LOCAL_PREVIEW_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun onLivePartialTranscript(rawPartial: String) {
+        if (!liveSyncHealthy || _uiState.value.phase != OrbPhase.RECORDING) return
+        val cleaned = rawPartial.trim()
+        if (cleaned.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastLiveUpdateMs < LIVE_DIFF_THROTTLE_MS) return
+        lastLiveUpdateMs = now
+
+        scope.launch(Dispatchers.Default) {
+            liveEditMutex.withLock {
+                if (!liveSyncHealthy || _uiState.value.phase != OrbPhase.RECORDING) return@withLock
+                val updated = insertionEngine.applyLiveStreamingUpdate(
+                    previousCommitted = liveCommittedText,
+                    nextRawText = cleaned,
+                    surrounding = capturedContext,
+                )
+                if (updated != null) {
+                    liveCommittedText = updated
+                } else {
+                    // 光标被用户手动移动或当前 App 不支持实时差量，静默停更并交由最终落字处理
+                    liveSyncHealthy = false
+                }
+            }
+        }
+    }
+
+    private suspend fun eraseLiveDraftIfAny(surrounding: SurroundingContext) {
+        withContext(NonCancellable + Dispatchers.Default) {
+            liveEditMutex.withLock {
+                if (liveCommittedText.isNotEmpty()) {
+                    insertionEngine.applyLiveStreamingUpdate(
+                        previousCommitted = liveCommittedText,
+                        nextRawText = "",
+                        surrounding = surrounding,
+                    )
+                    liveCommittedText = ""
+                }
+            }
+        }
+    }
 
     private suspend fun runTranscribeAndDeliver(
         wavFile: File,
@@ -511,6 +629,7 @@ class DictationPipeline(
         }
 
         if (asrError != null) {
+            eraseLiveDraftIfAny(surrounding)
             val retainedPath = audioStore.retain(wavFile)
             val errMsg = HttpClients.friendlyError(asrError)
             val savedId = persistFailure(
@@ -534,6 +653,7 @@ class DictationPipeline(
         }
 
         if (rawTranscript.isBlank()) {
+            eraseLiveDraftIfAny(surrounding)
             resetToIdle()
             showBanner(RecoveryBanner.Notice("未识别到有效内容", isError = false), autoHideMs = 2000L)
             return
@@ -588,14 +708,19 @@ class DictationPipeline(
         }
         val llmMs = if (willRunLlm) (System.currentTimeMillis() - llmStarted).coerceAtLeast(1L) else 0L
 
-        // ★ 关键路径优化：立刻执行光标填入！绝不让数据库写入与重复查应用名拖慢文字上屏！
+        // ★ 关键路径优化：立刻执行光标填入或原地差量定稿！若实时草稿已等于成稿则 0ms 零闪烁收尾！
         val insertStarted = System.currentTimeMillis()
         val insertResult = withContext(Dispatchers.Default) {
-            insertionEngine.insert(
-                text = finalText,
-                surrounding = surrounding,
-                neverUseClipboard = settings.neverUseClipboard,
-            )
+            liveEditMutex.withLock {
+                val draft = if (retryRecordId == null) liveCommittedText else ""
+                liveCommittedText = ""
+                insertionEngine.finalizeAfterLiveStreaming(
+                    previousCommitted = draft,
+                    finalText = finalText,
+                    surrounding = surrounding,
+                    neverUseClipboard = settings.neverUseClipboard,
+                )
+            }
         }
         val insertMs = (System.currentTimeMillis() - insertStarted).coerceAtLeast(1L)
         val totalWaitMs = (System.currentTimeMillis() - stopTapMs).coerceAtLeast(1L)
@@ -723,9 +848,14 @@ class DictationPipeline(
     private fun handleCaptureFailure(err: Throwable) {
         if (_uiState.value.phase != OrbPhase.RECORDING) return
         timerJob?.cancel()
+        localLivePreviewJob?.cancel()
+        localLivePreviewJob = null
+        liveSyncHealthy = false
         streamingSession?.abort()
         streamingSession = null
+        val ctx = capturedContext
         scope.launch {
+            eraseLiveDraftIfAny(ctx)
             withContext(NonCancellable + Dispatchers.IO) { captureEngine.stop() }
             onDemoteMicForeground()
             resetToIdle()
@@ -734,12 +864,16 @@ class DictationPipeline(
         }
     }
 
-    /** 极平滑低通阻尼滤波，专供柔和渐变呼吸光晕，彻底消除抖动感 */
+    /** 快起缓落声学包络滤波：开口瞬间波形条灵敏响应，停顿回落丝滑柔和、绝不生硬抖动 */
     private fun handleAudioLevel(level: Float) {
         _uiState.update { state ->
             if (state.phase != OrbPhase.RECORDING) return@update state
             val target = level.coerceIn(0f, 1f)
-            val smoothed = state.smoothAudioGlow * 0.78f + target * 0.22f
+            val smoothed = if (target >= state.smoothAudioGlow) {
+                state.smoothAudioGlow * 0.45f + target * 0.55f
+            } else {
+                state.smoothAudioGlow * 0.76f + target * 0.24f
+            }
             state.copy(smoothAudioGlow = smoothed.coerceIn(0.05f, 1f))
         }
     }
@@ -780,5 +914,11 @@ class DictationPipeline(
 
     companion object {
         private const val MIN_AUDIO_BYTES = 4_800L
+        private const val LIVE_DIFF_THROTTLE_MS = 160L
+        private const val LOCAL_PREVIEW_INTERVAL_MS = 650L
+        // 至少新增 ~0.4 秒音频（12.8KB）才触发下一次本地实时预览，避免静音空跑推理
+        private const val LOCAL_PREVIEW_MIN_DELTA_BYTES = 12_800
+        // 单句超 25 秒（800KB）后暂停本地滑窗预览，把算力留给停说后的最终整句识别
+        private const val LOCAL_PREVIEW_MAX_BYTES = 800_000
     }
 }
