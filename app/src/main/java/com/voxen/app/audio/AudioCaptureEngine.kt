@@ -9,6 +9,7 @@ import android.media.MediaRecorder
 import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -17,9 +18,8 @@ import kotlin.concurrent.thread
 
 /**
  * 16kHz / 单声道 / 16-bit PCM 录音引擎：
- * - 一边写入本地临时 WAV（保证流式异常或网络中断时零丢录音、可一键重试），
- * - 一边以 ~50ms 低延迟分块回调给真流式 ASR 与悬浮球实时 5 柱声波。
- * - 具备蓝牙路由首帧纯零静音过滤与独立有界清理线程，避免驱动卡顿锁死主线程。
+ * - 实时分发 50ms 音频块给流式 WebSocket，同时维护轻量内存 PCM 镜像（供本地离线 SenseVoice 零磁盘 IO 直读！）
+ * - 并行落盘本地临时 WAV，保证网络故障时零丢音一键重试。
  */
 class AudioCaptureEngine(private val context: Context) {
 
@@ -28,6 +28,8 @@ class AudioCaptureEngine(private val context: Context) {
         val pcmBytes: Long,
         val durationMs: Long,
         val hasSpeech: Boolean,
+        /** 若音频不超过内存上限，直接携带内存 PCM 供端侧离线模型零磁盘读取 */
+        val inMemoryPcm: ByteArray?,
     )
 
     sealed interface StopOutcome {
@@ -46,6 +48,7 @@ class AudioCaptureEngine(private val context: Context) {
     @SuppressLint("MissingPermission")
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun start(
+        keepInMemoryPcm: Boolean = false,
         onLevel: (Float) -> Unit,
         onPcmChunk: (ByteArray, Int) -> Unit,
         onLive: () -> Unit,
@@ -93,6 +96,7 @@ class AudioCaptureEngine(private val context: Context) {
             record = audioRecord,
             wavFile = tempWav,
             startedAtMs = System.currentTimeMillis(),
+            memPcm = if (keepInMemoryPcm) ByteArrayOutputStream(64 * 1024) else null,
         )
         activeSession = session
 
@@ -106,7 +110,6 @@ class AudioCaptureEngine(private val context: Context) {
                         val read = session.record.read(chunk, 0, chunk.size)
                         if (read > 0) {
                             if (!isLive) {
-                                // 过滤蓝牙耳机刚建立通道时的纯零帧
                                 if (SpeechActivityDetector.isDigitalSilence(chunk, read) &&
                                     droppedSilenceBytes < MAX_LEADING_SILENCE_BYTES
                                 ) {
@@ -117,6 +120,13 @@ class AudioCaptureEngine(private val context: Context) {
                                 runCatching { onLive() }
                             }
                             fos.write(chunk, 0, read)
+                            session.memPcm?.let { mem ->
+                                if (mem.size() + read <= MAX_IN_MEMORY_PCM_BYTES) {
+                                    mem.write(chunk, 0, read)
+                                } else {
+                                    session.memOverflow = true
+                                }
+                            }
                             session.pcmBytesWritten += read
                             val rms = SpeechActivityDetector.computeRms(chunk, read)
                             session.frameRms.add(rms)
@@ -138,7 +148,10 @@ class AudioCaptureEngine(private val context: Context) {
         }
     }
 
-    suspend fun stop(timeoutMs: Long = STOP_TIMEOUT_MS): StopOutcome? {
+    suspend fun stop(
+        timeoutMs: Long = STOP_TIMEOUT_MS,
+        onReadLoopFinished: (() -> Unit)? = null,
+    ): StopOutcome? {
         val session = activeSession ?: return null
         val deferred = synchronized(session) {
             session.stopping = true
@@ -146,7 +159,7 @@ class AudioCaptureEngine(private val context: Context) {
             if (!session.cleanupStarted) {
                 session.cleanupStarted = true
                 thread(name = "voxen-audio-cleanup", isDaemon = true) {
-                    finishCleanup(session)
+                    finishCleanup(session, onReadLoopFinished)
                 }
             }
             session.cleanupDeferred
@@ -154,7 +167,7 @@ class AudioCaptureEngine(private val context: Context) {
         return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: StopOutcome.TimedOut
     }
 
-    private fun finishCleanup(session: Session) {
+    private fun finishCleanup(session: Session, onReadLoopFinished: (() -> Unit)?) {
         var stopError: Throwable? = null
         var hardwareReleased = false
         val outcome = try {
@@ -166,6 +179,8 @@ class AudioCaptureEngine(private val context: Context) {
                 stopError = e
             }
             awaitUninterruptibly(session.workerDone)
+            // 读循环收尾瞬间立刻触发流式 commit，既不吞最后一个音节，又与释放硬件/写 WAV 头并行
+            runCatching { onReadLoopFinished?.invoke() }
             session.record.release()
             hardwareReleased = true
 
@@ -183,12 +198,14 @@ class AudioCaptureEngine(private val context: Context) {
                     val durationMs = (session.pcmBytesWritten * 1000L) /
                         (WavCodec.SAMPLE_RATE_16K * WavCodec.BYTES_PER_SAMPLE)
                     val hasSpeech = SpeechActivityDetector.containsSpeech(session.frameRms)
+                    val inMem = if (!session.memOverflow) session.memPcm?.toByteArray() else null
                     StopOutcome.Completed(
                         CaptureResult(
                             wavFile = session.wavFile,
                             pcmBytes = session.pcmBytesWritten,
                             durationMs = durationMs.coerceAtLeast(System.currentTimeMillis() - session.startedAtMs),
                             hasSpeech = hasSpeech,
+                            inMemoryPcm = inMem,
                         )
                     )
                 }
@@ -223,6 +240,8 @@ class AudioCaptureEngine(private val context: Context) {
         val record: AudioRecord,
         val wavFile: File,
         val startedAtMs: Long,
+        val memPcm: ByteArrayOutputStream?,
+        @Volatile var memOverflow: Boolean = false,
         @Volatile var running: Boolean = true,
         @Volatile var stopping: Boolean = false,
         var pcmBytesWritten: Long = 0L,
@@ -235,8 +254,9 @@ class AudioCaptureEngine(private val context: Context) {
 
     companion object {
         private const val MIN_BUFFER_BYTES = 8_192
-        private const val CHUNK_BYTES = 1_600 // 50ms @ 16kHz 16-bit mono
-        private const val MAX_LEADING_SILENCE_BYTES = 32_000 // 最多跳过 1 秒首帧纯零
+        private const val CHUNK_BYTES = 1_600
+        private const val MAX_LEADING_SILENCE_BYTES = 32_000
+        private const val MAX_IN_MEMORY_PCM_BYTES = 10 * 1024 * 1024
         private const val STOP_TIMEOUT_MS = 2_500L
     }
 }

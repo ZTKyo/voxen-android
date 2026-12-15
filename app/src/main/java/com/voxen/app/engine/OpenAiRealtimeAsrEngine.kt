@@ -47,7 +47,7 @@ object RealtimeProtocolCodec {
                     "${wsBase}${sep}intent=transcription"
                 }
             }
-            AsrProtocol.OPENAI_COMPAT_HTTP -> wsBase
+            else -> wsBase
         }
     }
 
@@ -93,7 +93,7 @@ object RealtimeProtocolCodec {
                 }.toString()
             }
 
-            AsrProtocol.OPENAI_COMPAT_HTTP -> "{}"
+            else -> "{}"
         }
     }
 
@@ -162,6 +162,7 @@ class OpenAiRealtimeAsrSession(
     private val failed = AtomicBoolean(false)
     private var socketOpened = false
     private var finishRequested = false
+    private var commitSent = false
 
     private val finalSegments = mutableListOf<String>()
     private var latestPartialText = ""
@@ -199,29 +200,39 @@ class OpenAiRealtimeAsrSession(
     }
 
     override suspend fun finishAndAwaitTranscript(): String {
-        val remaining: ByteArray? = synchronized(lock) {
+        val shouldCommitNow: Pair<Boolean, ByteArray?> = synchronized(lock) {
             finishRequested = true
-            if (pendingPcm.size() > 0) {
-                val bytes = pendingPcm.toByteArray()
-                pendingPcm.reset()
-                bytes
+            if (socketOpened && !commitSent) {
+                commitSent = true
+                val bytes = if (pendingPcm.size() > 0) {
+                    val arr = pendingPcm.toByteArray()
+                    pendingPcm.reset()
+                    arr
+                } else null
+                true to bytes
             } else {
-                null
+                // 若连接尚未 onOpen，交由 onOpen 发送 session.update 后再冲刷并 commit，严保协议帧序
+                false to null
             }
         }
-        if (!failed.get()) {
-            if (remaining != null && remaining.isNotEmpty()) {
-                sendAudioFrame(remaining)
-            }
-            ws.send(RealtimeProtocolCodec.buildCommitPayload())
-            if (config.protocol == AsrProtocol.DASHSCOPE_REALTIME_WS) {
-                ws.send(RealtimeProtocolCodec.buildSessionFinishPayload())
-            }
+        if (shouldCommitNow.first && !failed.get()) {
+            sendRemainingAndCommit(shouldCommitNow.second)
         }
         return try {
             withTimeout(FINISH_WAIT_MS) { completion.await() }
         } finally {
             closeSocketQuietly()
+        }
+    }
+
+    private fun sendRemainingAndCommit(remaining: ByteArray?) {
+        if (closed.get() || failed.get()) return
+        if (remaining != null && remaining.isNotEmpty()) {
+            sendAudioFrame(remaining)
+        }
+        ws.send(RealtimeProtocolCodec.buildCommitPayload())
+        if (config.protocol == AsrProtocol.DASHSCOPE_REALTIME_WS) {
+            ws.send(RealtimeProtocolCodec.buildSessionFinishPayload())
         }
     }
 
@@ -248,17 +259,23 @@ class OpenAiRealtimeAsrSession(
     }
 
     private fun flushBufferedFrames() {
-        val buffered: ByteArray? = synchronized(lock) {
+        val pair: Pair<ByteArray?, Boolean> = synchronized(lock) {
             socketOpened = true
-            if (pendingPcm.size() > 0) {
-                val bytes = pendingPcm.toByteArray()
+            val bytes = if (pendingPcm.size() > 0) {
+                val arr = pendingPcm.toByteArray()
                 pendingPcm.reset()
-                bytes
+                arr
             } else {
                 null
             }
+            val commitNow = finishRequested && !commitSent
+            if (commitNow) commitSent = true
+            bytes to commitNow
         }
-        if (buffered != null && buffered.isNotEmpty()) {
+        val (buffered, commitNow) = pair
+        if (commitNow) {
+            sendRemainingAndCommit(buffered)
+        } else if (buffered != null && buffered.isNotEmpty()) {
             sendAudioFrame(buffered)
         }
     }

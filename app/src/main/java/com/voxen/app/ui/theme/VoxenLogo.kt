@@ -7,27 +7,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * 原创 Voxen 几何声波 V 标识：
- * 两条建筑感圆角斜翼围合中心垂直聚音脉冲，在 18dp 悬浮球与大尺寸启动页均锐利克制。
+ * 原创 Voxen 3×3 声阵 V 标识（Acoustic V-Matrix）：
+ * 汲取等距点阵的秩序美学，5 颗满亮圆点构筑向心汇聚的 V 声阵，中心微亮声核（44%）与 3 颗暗点（20%）形成精密纵深感。
+ * 在 34dp 小悬浮球、46dp 激活球及大尺寸品牌头图上均锐利平衡。
  */
 @Composable
 fun VoxenMark(
@@ -35,33 +31,29 @@ fun VoxenMark(
     color: Color = Color.White,
 ) {
     Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val stroke = w * 0.145f
+        val side = size.minDimension
+        val radius = side * 0.122f
+        val step = side * 0.345f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
 
-        val path = androidx.compose.ui.graphics.Path().apply {
-            moveTo(w * 0.16f, h * 0.24f)
-            lineTo(w * 0.50f, h * 0.84f)
-            lineTo(w * 0.84f, h * 0.24f)
+        // 3×3 透明度矩阵：Row 0 [● ○ ●] / Row 1 [● ◐ ●] / Row 2 [○ ● ○]
+        val alphas = arrayOf(
+            floatArrayOf(1.00f, 0.22f, 1.00f),
+            floatArrayOf(1.00f, 0.44f, 1.00f),
+            floatArrayOf(0.22f, 1.00f, 0.22f),
+        )
+        for (row in 0..2) {
+            for (col in 0..2) {
+                val x = cx + (col - 1) * step
+                val y = cy + (row - 1) * step
+                drawCircle(
+                    color = color.copy(alpha = color.alpha * alphas[row][col]),
+                    radius = radius,
+                    center = Offset(x, y),
+                )
+            }
         }
-        drawPath(
-            path = path,
-            color = color,
-            style = Stroke(
-                width = stroke,
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round,
-            ),
-        )
-
-        val pillW = w * 0.145f
-        val pillH = h * 0.30f
-        drawRoundRect(
-            color = color,
-            topLeft = Offset((w - pillW) / 2f, h * 0.16f),
-            size = Size(pillW, pillH),
-            cornerRadius = CornerRadius(pillW / 2f, pillW / 2f),
-        )
     }
 }
 
@@ -78,12 +70,12 @@ fun VoxenWordmark(
         Box(
             modifier = Modifier
                 .size(badgeSize)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(badgeSize * 0.28f))
                 .background(palette.accentFill),
             contentAlignment = Alignment.Center,
         ) {
             VoxenMark(
-                modifier = Modifier.size(badgeSize * 0.56f),
+                modifier = Modifier.size(badgeSize * 0.62f),
                 color = palette.onAccentFill,
             )
         }
@@ -91,8 +83,8 @@ fun VoxenWordmark(
         Text(
             text = "Voxen",
             fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.4).sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.5).sp,
             color = palette.inkPrimary,
         )
     }

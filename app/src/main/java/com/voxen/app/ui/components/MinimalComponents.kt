@@ -1,10 +1,15 @@
 package com.voxen.app.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -53,9 +59,9 @@ fun VoxenCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(20.dp))
             .background(palette.surface)
-            .border(0.75.dp, palette.hairline, RoundedCornerShape(22.dp))
+            .border(0.5.dp, palette.hairline, RoundedCornerShape(20.dp))
             .padding(contentPadding),
         content = content,
     )
@@ -75,7 +81,7 @@ fun VoxenSectionTitle(
             color = palette.inkPrimary,
         )
         if (!subtitle.isNullOrBlank()) {
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -94,12 +100,26 @@ fun VoxenPrimaryPillButton(
     loading: Boolean = false,
 ) {
     val palette = VoxenPalette.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.975f else 1f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        label = "primaryScale",
+    )
+
     Box(
         modifier = modifier
+            .scale(scale)
             .height(48.dp)
             .clip(CircleShape)
             .background(if (enabled) palette.accentFill else palette.surfaceSubtle)
-            .clickable(enabled = enabled && !loading, onClick = onClick)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled && !loading,
+                onClick = onClick,
+            )
             .padding(horizontal = 22.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -130,12 +150,26 @@ fun VoxenSecondaryPillButton(
     textColor: Color? = null,
 ) {
     val palette = VoxenPalette.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.975f else 1f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        label = "secondaryScale",
+    )
+
     Box(
         modifier = modifier
+            .scale(scale)
             .height(44.dp)
             .clip(CircleShape)
             .background(palette.surfaceSubtle)
-            .clickable(enabled = enabled && !loading, onClick = onClick)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled && !loading,
+                onClick = onClick,
+            )
             .padding(horizontal = 18.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -181,7 +215,7 @@ fun VoxenSegmentedBar(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(38.dp)
+                    .height(36.dp)
                     .clip(CircleShape)
                     .background(bg)
                     .clickable { onSelect(index) },
@@ -190,7 +224,7 @@ fun VoxenSegmentedBar(
                 Text(
                     text = label,
                     color = if (selected) palette.inkPrimary else palette.inkSecondary,
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -244,7 +278,7 @@ fun VoxenTextField(
                 .heightIn(min = if (singleLine) 46.dp else 96.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(palette.canvas)
-                .border(0.75.dp, palette.hairline, RoundedCornerShape(14.dp))
+                .border(0.5.dp, palette.hairline, RoundedCornerShape(14.dp))
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
         ) {

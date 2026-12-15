@@ -1,5 +1,6 @@
 package com.voxen.app.engine
 
+import com.voxen.app.audio.AudioCompressor
 import com.voxen.app.core.model.AsrConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,23 +12,30 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
+data class BatchAsrResult(
+    val text: String,
+    val encodeMs: Long = 0L,
+)
+
 /**
- * 通用 OpenAI 兼容 HTTP 语音识别引擎：
- * 兼容硅基流动 SenseVoiceSmall（免费直连）、Groq Whisper Large V3 Turbo、
- * OpenAI Whisper、阶跃星辰 Step-ASR、自建 faster-whisper / speaches 等所有标准接口。
- *
- * 内置：
- * 1. Whisper 静音幻觉过滤（no_speech_prob + 中英日韩常见静音幻觉短语表）。
- * 2. 术语词典 prompt 偏置 + 词典回声自动检测重传。
- * 3. 若某服务商拒绝 prompt / verbose_json（返回 400/422），自动回退精简参数重试一次。
+ * 优化后的通用 OpenAI 兼容 HTTP 语音识别引擎：
+ * 1. 修复硅基流动（SenseVoiceSmall）400 双重上传 Bug：识别到硅基流动或精简网关时，首次请求直接只传 file + model！
+ * 2. 上传前自动将 WAV 硬件压缩为 32kbps M4A/AAC（体积直降 ~88%），大幅缩短手机弱网/VPN 下上传时间。
+ * 3. Whisper 兼容服务商保留 verbose_json 静音幻觉过滤、术语词典偏置与词典回声重传防御。
  */
-class OpenAiBatchAsrEngine : BatchAsrEngine {
+class OpenAiBatchAsrEngine(private val cacheDir: File? = null) : BatchAsrEngine {
 
     override suspend fun transcribeFile(
         wavFile: File,
         config: AsrConfig,
         vocabulary: List<String>,
-    ): String = withContext(Dispatchers.IO) {
+    ): String = transcribeFileTimed(wavFile, config, vocabulary).text
+
+    suspend fun transcribeFileTimed(
+        wavFile: File,
+        config: AsrConfig,
+        vocabulary: List<String>,
+    ): BatchAsrResult = withContext(Dispatchers.IO) {
         if (!wavFile.exists() || wavFile.length() <= 44L) {
             throw IOException("录音文件为空")
         }
@@ -35,32 +43,54 @@ class OpenAiBatchAsrEngine : BatchAsrEngine {
             throw IOException("请先在设置中填写语音识别接口与 API Key")
         }
 
-        val prompt = vocabulary.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
-        val first = try {
-            executeMultipart(wavFile, config, prompt = prompt, verbose = true)
-        } catch (e: ApiHttpException) {
-            // 部分国产兼容接口（如部分 SenseVoice/Step 网关）不接受 verbose_json 或 prompt，自动降级精简请求
-            if (e.code in setOf(400, 422)) {
-                executeMultipart(wavFile, config, prompt = "", verbose = false)
-            } else {
-                throw e
+        val encStarted = System.currentTimeMillis()
+        val upload = if (config.compressBatchAudio && cacheDir != null) {
+            AudioCompressor.compressWavToM4aOrFallback(wavFile, cacheDir)
+        } else {
+            AudioCompressor.EncodedUpload(wavFile, "audio/wav", false)
+        }
+        val encodeMs = if (upload.isTempCompressed) System.currentTimeMillis() - encStarted else 0L
+
+        try {
+            val minimalOnly = shouldUseMinimalMultipart(config)
+            if (minimalOnly) {
+                val res = executeMultipart(upload, config, prompt = "", minimalMode = true)
+                return@withContext BatchAsrResult(res.text, encodeMs)
+            }
+
+            val prompt = vocabulary.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+            val first = try {
+                executeMultipart(upload, config, prompt = prompt, minimalMode = false)
+            } catch (e: ApiHttpException) {
+                if (e.code in setOf(400, 422)) {
+                    executeMultipart(upload, config, prompt = "", minimalMode = true)
+                } else {
+                    throw e
+                }
+            }
+
+            if (prompt.isEmpty() || !BatchAsrFilter.isVocabularyEcho(first.text, prompt)) {
+                return@withContext BatchAsrResult(first.text, encodeMs)
+            }
+            if (first.noSpeechProb >= ECHO_SILENCE_THRESHOLD) {
+                return@withContext BatchAsrResult("", encodeMs)
+            }
+
+            val retry = executeMultipart(upload, config, prompt = "", minimalMode = false)
+            val text = if (BatchAsrFilter.isUnreliableRetry(retry.text, retry.noSpeechProb)) "" else retry.text
+            BatchAsrResult(text, encodeMs)
+        } finally {
+            if (upload.isTempCompressed) {
+                runCatching { upload.file.delete() }
             }
         }
-
-        if (prompt.isEmpty() || !BatchAsrFilter.isVocabularyEcho(first.text, prompt)) {
-            return@withContext first.text
-        }
-        if (first.noSpeechProb >= ECHO_SILENCE_THRESHOLD) return@withContext ""
-
-        val retry = executeMultipart(wavFile, config, prompt = "", verbose = true)
-        if (BatchAsrFilter.isUnreliableRetry(retry.text, retry.noSpeechProb)) "" else retry.text
     }
 
     private suspend fun executeMultipart(
-        wavFile: File,
+        upload: AudioCompressor.EncodedUpload,
         config: AsrConfig,
         prompt: String,
-        verbose: Boolean,
+        minimalMode: Boolean,
     ): ParsedTranscript {
         val baseUrl = resolveBatchBaseUrl(config.baseUrl)
         val url = if (baseUrl.endsWith("/audio/transcriptions")) {
@@ -72,18 +102,22 @@ class OpenAiBatchAsrEngine : BatchAsrEngine {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("model", config.model.trim())
-            .addFormDataPart("response_format", if (verbose) "verbose_json" else "json")
-            .addFormDataPart("temperature", "0")
-        if (config.language.isNotBlank()) {
-            multipart.addFormDataPart("language", config.language.trim())
+
+        if (!minimalMode) {
+            multipart.addFormDataPart("response_format", "verbose_json")
+            multipart.addFormDataPart("temperature", "0")
+            if (config.language.isNotBlank() && !config.language.equals("auto", ignoreCase = true)) {
+                multipart.addFormDataPart("language", config.language.trim())
+            }
+            if (prompt.isNotBlank()) {
+                multipart.addFormDataPart("prompt", prompt)
+            }
         }
-        if (prompt.isNotBlank()) {
-            multipart.addFormDataPart("prompt", prompt)
-        }
+
         multipart.addFormDataPart(
             "file",
-            wavFile.name,
-            wavFile.asRequestBody("audio/wav".toMediaType()),
+            upload.file.name,
+            upload.file.asRequestBody(upload.mimeType.toMediaType()),
         )
 
         val reqBuilder = Request.Builder()
@@ -113,6 +147,18 @@ class OpenAiBatchAsrEngine : BatchAsrEngine {
 
     companion object {
         private const val ECHO_SILENCE_THRESHOLD = 0.5
+
+        /**
+         * 硅基流动 SenseVoiceSmall / TeleSpeech 等国产接口仅接收精简字段 file + model，
+         * 提前走精简模式可彻底避免首次请求 HTTP 400 导致的双重上传！
+         */
+        internal fun shouldUseMinimalMultipart(config: AsrConfig): Boolean {
+            val url = config.baseUrl.lowercase()
+            val model = config.model.lowercase()
+            return url.contains("siliconflow") ||
+                model.contains("sensevoice") ||
+                model.contains("telespeech")
+        }
     }
 }
 

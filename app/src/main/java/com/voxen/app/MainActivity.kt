@@ -4,6 +4,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -86,6 +91,7 @@ private fun VoxenRootApp(container: AppContainer) {
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshPermissions()
+                container.localSenseVoiceEngine.refreshState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -109,32 +115,39 @@ private fun VoxenRootApp(container: AppContainer) {
             .background(palette.canvas)
             .statusBarsPadding(),
     ) {
-        when (currentTab) {
-            0 -> HomeScreen(
-                settings = settings,
-                health = health,
-                serviceRunning = serviceRunning,
-                todayChars = container.historyRepository.todayCharCount(records),
-                recentRecords = records,
-                settingsRepository = container.settingsRepository,
-                onRefreshPermissions = refreshPermissions,
-                onNavigateToSettings = { currentTab = 2 },
-                onOpenOnboarding = { forceOnboarding = true },
-            )
-            1 -> HistoryScreen(
-                records = records,
-                settings = settings,
-                historyRepository = container.historyRepository,
-                llmPostProcessor = container.llmPostProcessor,
-            )
-            2 -> SettingsScreen(
-                settings = settings,
-                settingsRepository = container.settingsRepository,
-                onOpenOnboarding = { forceOnboarding = true },
-            )
+        AnimatedContent(
+            targetState = currentTab,
+            transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(130)) },
+            label = "tabTransition",
+        ) { tab ->
+            when (tab) {
+                0 -> HomeScreen(
+                    settings = settings,
+                    health = health,
+                    serviceRunning = serviceRunning,
+                    todayChars = container.historyRepository.todayCharCount(records),
+                    recentRecords = records,
+                    settingsRepository = container.settingsRepository,
+                    localSenseVoiceEngine = container.localSenseVoiceEngine,
+                    onRefreshPermissions = refreshPermissions,
+                    onNavigateToSettings = { currentTab = 2 },
+                    onOpenOnboarding = { forceOnboarding = true },
+                )
+                1 -> HistoryScreen(
+                    records = records,
+                    settings = settings,
+                    historyRepository = container.historyRepository,
+                    llmPostProcessor = container.llmPostProcessor,
+                )
+                else -> SettingsScreen(
+                    settings = settings,
+                    settingsRepository = container.settingsRepository,
+                    localSenseVoiceEngine = container.localSenseVoiceEngine,
+                    onOpenOnboarding = { forceOnboarding = true },
+                )
+            }
         }
 
-        // 悬浮极简胶囊底栏（去重型系统 BottomNavigationBar 工程感）
         FloatingCapsuleNavBar(
             selectedTab = currentTab,
             onSelect = { currentTab = it },
@@ -158,7 +171,7 @@ private fun FloatingCapsuleNavBar(
             .shadow(14.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.14f), spotColor = Color.Black.copy(alpha = 0.14f))
             .clip(CircleShape)
             .background(palette.surface)
-            .border(0.75.dp, palette.hairline, CircleShape)
+            .border(0.5.dp, palette.hairline, CircleShape)
             .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,

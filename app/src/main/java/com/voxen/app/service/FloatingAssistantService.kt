@@ -74,6 +74,7 @@ class FloatingAssistantService : Service() {
             settingsRepository = container.settingsRepository,
             historyRepository = container.historyRepository,
             audioStore = container.audioStore,
+            localSenseVoiceEngine = container.localSenseVoiceEngine,
             insertionEngine = insertionEngine,
             onPromoteMicForeground = { enterForeground(includeMicrophone = true) },
             onDemoteMicForeground = { enterForeground(includeMicrophone = false) },

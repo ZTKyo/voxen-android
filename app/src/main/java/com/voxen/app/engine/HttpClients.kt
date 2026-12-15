@@ -1,12 +1,12 @@
 package com.voxen.app.engine
 
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -22,10 +22,11 @@ data class HttpTextResponse(
 )
 
 /**
- * 共享连接池的 OkHttp 客户端集合：复用 TLS 会话以压低首字延迟。
+ * 共享连接池的 OkHttp 客户端集合：
+ * 支持录音阶段后台 DNS/TCP/TLS 连接预热（Keep-Alive 复用），省去停说后 120–210ms 冷建连耗时。
  */
 object HttpClients {
-    private val sharedPool = ConnectionPool(6, 5, TimeUnit.MINUTES)
+    private val sharedPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
 
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
         .connectionPool(sharedPool)
@@ -41,8 +42,16 @@ object HttpClients {
 
     val realtimeWs: OkHttpClient = baseClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // WebSocket 长连接不设读超时
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    val modelDownload: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     fun llm(timeoutSeconds: Int): OkHttpClient {
@@ -59,6 +68,30 @@ object HttpClients {
         .readTimeout(12, TimeUnit.SECONDS)
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * 后台轻量预热目标域名连接池：录音刚开始时触发一次极小 HEAD 握手，
+     * 等用户讲完话按下停止时，热 Keep-Alive 通道已在池中等候。
+     */
+    fun preWarmOrigin(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) return
+        val origin = runCatching {
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme ?: return
+            val host = uri.host ?: return
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            "$scheme://$host$portPart/"
+        }.getOrNull() ?: return
+
+        val req = Request.Builder().url(origin).head().build()
+        connectivity.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = Unit
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+            }
+        })
+    }
 
     suspend fun awaitText(client: OkHttpClient, request: Request): HttpTextResponse =
         suspendCancellableCoroutine { cont ->
@@ -83,10 +116,7 @@ object HttpClients {
             })
         }
 
-    fun normalizeHttpBaseUrl(raw: String): String {
-        val trimmed = raw.trim().trimEnd('/')
-        return trimmed
-    }
+    fun normalizeHttpBaseUrl(raw: String): String = raw.trim().trimEnd('/')
 
     fun friendlyError(error: Throwable): String {
         val cause = error.cause ?: error

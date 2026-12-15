@@ -25,10 +25,6 @@ import kotlinx.serialization.json.Json
 
 private val Context.voxenDataStore: DataStore<Preferences> by preferencesDataStore(name = "voxen_settings")
 
-/**
- * 统一设置仓库：非敏感结构化配置存于 Jetpack DataStore，
- * ASR 与 LLM 两套 API Key 分离保存在 AndroidKeyStore 硬件加密保险箱中。
- */
 class SettingsRepository(
     context: Context,
     private val secretVault: SecretVault,
@@ -45,6 +41,7 @@ class SettingsRepository(
     private val secretsFlow = MutableStateFlow(
         SecretsSnapshot(
             asrKey = secretVault.getSecret(SecretVault.KEY_ASR_API_KEY),
+            asrAppId = secretVault.getSecret(SecretVault.KEY_ASR_APP_ID),
             llmKey = secretVault.getSecret(SecretVault.KEY_LLM_API_KEY),
         )
     )
@@ -62,7 +59,7 @@ class SettingsRepository(
         secretsFlow,
     ) { base, secrets ->
         base.copy(
-            asr = base.asr.copy(apiKey = secrets.asrKey),
+            asr = base.asr.copy(apiKey = secrets.asrKey, appId = secrets.asrAppId),
             llm = base.llm.copy(apiKey = secrets.llmKey),
         )
     }.stateIn(
@@ -71,11 +68,14 @@ class SettingsRepository(
         initialValue = AppSettings().let { base ->
             val secrets = secretsFlow.value
             base.copy(
-                asr = base.asr.copy(apiKey = secrets.asrKey),
+                asr = base.asr.copy(apiKey = secrets.asrKey, appId = secrets.asrAppId),
                 llm = base.llm.copy(apiKey = secrets.llmKey),
             )
         },
     )
+
+    /** 零磁盘反序列化开销的快速内存快照（录音热路径直接调用） */
+    fun current(): AppSettings = settings.value
 
     suspend fun snapshot(): AppSettings = withContext(Dispatchers.IO) {
         val raw = dataStore.data.first()[KEY_SETTINGS_JSON]
@@ -87,7 +87,7 @@ class SettingsRepository(
         val merged = ensureBuiltInModesPresent(parsed)
         val secrets = secretsFlow.value
         merged.copy(
-            asr = merged.asr.copy(apiKey = secrets.asrKey),
+            asr = merged.asr.copy(apiKey = secrets.asrKey, appId = secrets.asrAppId),
             llm = merged.llm.copy(apiKey = secrets.llmKey),
         )
     }
@@ -98,14 +98,17 @@ class SettingsRepository(
         if (updated.asr.apiKey != secretsFlow.value.asrKey) {
             secretVault.putSecret(SecretVault.KEY_ASR_API_KEY, updated.asr.apiKey.trim())
         }
+        if (updated.asr.appId != secretsFlow.value.asrAppId) {
+            secretVault.putSecret(SecretVault.KEY_ASR_APP_ID, updated.asr.appId.trim())
+        }
         if (updated.llm.apiKey != secretsFlow.value.llmKey) {
             secretVault.putSecret(SecretVault.KEY_LLM_API_KEY, updated.llm.apiKey.trim())
         }
         secretsFlow.value = SecretsSnapshot(
             asrKey = updated.asr.apiKey.trim(),
+            asrAppId = updated.asr.appId.trim(),
             llmKey = updated.llm.apiKey.trim(),
         )
-        // 仅序列化不含密钥的配置本体（apiKey 字段已标 @Transient）
         val serialized = json.encodeToString(updated)
         dataStore.edit { prefs ->
             prefs[KEY_SETTINGS_JSON] = serialized
@@ -116,6 +119,12 @@ class SettingsRepository(
         val trimmed = apiKey.trim()
         secretVault.putSecret(SecretVault.KEY_ASR_API_KEY, trimmed)
         secretsFlow.value = secretsFlow.value.copy(asrKey = trimmed)
+    }
+
+    suspend fun updateAsrAppId(appId: String) = withContext(Dispatchers.IO) {
+        val trimmed = appId.trim()
+        secretVault.putSecret(SecretVault.KEY_ASR_APP_ID, trimmed)
+        secretsFlow.value = secretsFlow.value.copy(asrAppId = trimmed)
     }
 
     suspend fun updateLlmApiKey(apiKey: String) = withContext(Dispatchers.IO) {
@@ -141,6 +150,7 @@ class SettingsRepository(
 
     private data class SecretsSnapshot(
         val asrKey: String,
+        val asrAppId: String,
         val llmKey: String,
     )
 

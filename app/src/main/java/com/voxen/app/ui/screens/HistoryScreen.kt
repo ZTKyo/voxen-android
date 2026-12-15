@@ -79,7 +79,7 @@ fun HistoryScreen(
             Column {
                 Text("转录记录", style = MaterialTheme.typography.headlineMedium, color = palette.inkPrimary)
                 Text(
-                    text = if (records.isEmpty()) "录音与整理记录仅保存在本机" else "共 ${records.size} 条本地记录",
+                    text = if (records.isEmpty()) "录音与 6 阶段耗时仅保存在本机" else "共 ${records.size} 条本地记录 · 点击可查看分段耗时",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
@@ -116,7 +116,7 @@ fun HistoryScreen(
                     Text("还没有语音输入记录", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "使用悬浮球说一段话后，这里会展示转写结果、延迟与失败重试入口。",
+                        text = "使用悬浮球说一段话后，这里会展示转写文本、6 阶段耗时与重试入口。",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,
                     )
@@ -142,12 +142,8 @@ fun HistoryScreen(
                             Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
                         },
                         onRetryAudio = {
-                            if (FloatingAssistantService.isRunning.value) {
-                                FloatingAssistantService.retryRecord(context, item.id)
-                                Toast.makeText(context, "正在用保留的本地录音重试…", Toast.LENGTH_SHORT).show()
-                            } else {
-                                FloatingAssistantService.retryRecord(context, item.id)
-                            }
+                            FloatingAssistantService.retryRecord(context, item.id)
+                            Toast.makeText(context, "正在用保留的本地录音重试…", Toast.LENGTH_SHORT).show()
                         },
                         onReprocessMode = { modeId ->
                             val mode = settings.modes.firstOrNull { it.id == modeId } ?: return@HistoryItemCard
@@ -162,6 +158,8 @@ fun HistoryScreen(
                                         vocabulary = settings.vocabulary,
                                         replacements = settings.replacements,
                                         sourceAppLabel = item.sourceAppLabel,
+                                        asrConfig = settings.asr,
+                                        forceRunLlm = !mode.bypassLlm,
                                     )
                                     val elapsed = System.currentTimeMillis() - started
                                     historyRepository.updateRecord(
@@ -169,7 +167,7 @@ fun HistoryScreen(
                                             modeId = mode.id,
                                             modeName = mode.name,
                                             finalText = out,
-                                            llmLatencyMs = elapsed,
+                                            llmLatencyMs = if (mode.bypassLlm) 0L else elapsed,
                                             status = RecordStatus.SUCCESS,
                                             errorMessage = "",
                                         )
@@ -219,7 +217,7 @@ private fun HistoryItemCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = record.modeName,
                     fontSize = 11.5.sp,
@@ -230,11 +228,22 @@ private fun HistoryItemCard(
                         .background(palette.surfaceSubtle)
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 )
+                if (record.asrEngineLabel.isNotBlank()) {
+                    Text(
+                        text = record.asrEngineLabel,
+                        fontSize = 11.sp,
+                        color = palette.inkSecondary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(palette.canvas)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
                 if (record.sourceAppLabel.isNotBlank()) {
                     Text(
                         text = record.sourceAppLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.inkSecondary,
+                        color = palette.inkMuted,
                     )
                 }
             }
@@ -267,25 +276,67 @@ private fun HistoryItemCard(
             )
         }
 
-        // 耗时信息
-        if (record.status == RecordStatus.SUCCESS && (record.asrLatencyMs > 0 || record.llmLatencyMs > 0)) {
+        // 紧凑总耗时条
+        if (record.status == RecordStatus.SUCCESS && (record.totalWaitMs > 0 || record.asrLatencyMs > 0)) {
             Spacer(Modifier.height(8.dp))
-            val parts = buildList {
-                if (record.durationMs > 0) add("语音 %.1fs".format(Locale.US, record.durationMs / 1000.0))
-                if (record.asrLatencyMs > 0) add("识别 %dms".format(record.asrLatencyMs))
-                if (record.llmLatencyMs > 0) add("整理 %dms".format(record.llmLatencyMs))
+            val total = if (record.totalWaitMs > 0) record.totalWaitMs else (record.asrLatencyMs + record.llmLatencyMs)
+            val totalColor = when {
+                total <= 650L -> palette.successGreen
+                total >= 2000L -> palette.dangerRed
+                else -> palette.inkSecondary
             }
-            Text(
-                text = parts.joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.inkMuted,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "停说上屏 ${total}ms",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = totalColor,
+                )
+                val summary = buildList {
+                    if (record.durationMs > 0) add("语音 %.1fs".format(Locale.US, record.durationMs / 1000.0))
+                    if (record.asrLatencyMs > 0) add("识别 ${record.asrLatencyMs}ms")
+                    if (record.llmLatencyMs > 0) add("整理 ${record.llmLatencyMs}ms") else add("免整理")
+                }.joinToString(" · ")
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                )
+            }
         }
 
         if (expanded) {
             Spacer(Modifier.height(12.dp))
             HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
             Spacer(Modifier.height(10.dp))
+
+            // 6 阶段精细耗时剖析
+            if (record.status == RecordStatus.SUCCESS && record.totalWaitMs > 0) {
+                Text("全链路分段耗时诊断", style = MaterialTheme.typography.labelSmall, color = palette.inkSecondary)
+                Spacer(Modifier.height(4.dp))
+                val detailParts = buildList {
+                    add("停麦 ${record.stopCaptureMs}ms")
+                    if (record.encodeMs > 0) add("AAC压缩 ${record.encodeMs}ms")
+                    add("识别 ${record.asrLatencyMs}ms")
+                    add("AI整理 ${record.llmLatencyMs}ms")
+                    add("上屏 ${record.insertLatencyMs}ms")
+                    add("总等待 ${record.totalWaitMs}ms")
+                }.joinToString(" · ")
+                Text(
+                    text = detailParts,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkPrimary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.canvas)
+                        .padding(10.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+            }
 
             if (record.rawText.isNotBlank() && record.rawText != record.finalText) {
                 Text("语音识别原文", style = MaterialTheme.typography.labelSmall, color = palette.inkSecondary)

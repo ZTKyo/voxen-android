@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 
 /**
- * 零代码生成开销的轻量 SQLite WAL 历史记录库，负责存储成功转写与待重试失败记录。
+ * 轻量 SQLite WAL 历史记录库（v2 新增 6 阶段精准计时字段，无缝原地升级旧表）。
  */
 class HistoryRepository(
     context: Context,
@@ -120,8 +120,13 @@ class HistoryRepository(
         put(COL_SOURCE_PKG, sourcePackage)
         put(COL_SOURCE_APP, sourceAppLabel)
         put(COL_DURATION_MS, durationMs)
+        put(COL_STOP_MS, stopCaptureMs)
+        put(COL_ENCODE_MS, encodeMs)
         put(COL_ASR_MS, asrLatencyMs)
         put(COL_LLM_MS, llmLatencyMs)
+        put(COL_INSERT_MS, insertLatencyMs)
+        put(COL_TOTAL_WAIT_MS, totalWaitMs)
+        put(COL_ASR_ENGINE, asrEngineLabel)
         put(COL_STATUS, status.name)
         put(COL_ERROR, errorMessage)
         put(COL_AUDIO_PATH, audioPath)
@@ -137,13 +142,28 @@ class HistoryRepository(
         sourcePackage = getString(getColumnIndexOrThrow(COL_SOURCE_PKG)),
         sourceAppLabel = getString(getColumnIndexOrThrow(COL_SOURCE_APP)),
         durationMs = getLong(getColumnIndexOrThrow(COL_DURATION_MS)),
+        stopCaptureMs = getLongSafe(COL_STOP_MS),
+        encodeMs = getLongSafe(COL_ENCODE_MS),
         asrLatencyMs = getLong(getColumnIndexOrThrow(COL_ASR_MS)),
         llmLatencyMs = getLong(getColumnIndexOrThrow(COL_LLM_MS)),
+        insertLatencyMs = getLongSafe(COL_INSERT_MS),
+        totalWaitMs = getLongSafe(COL_TOTAL_WAIT_MS),
+        asrEngineLabel = getStringSafe(COL_ASR_ENGINE),
         status = runCatching { RecordStatus.valueOf(getString(getColumnIndexOrThrow(COL_STATUS))) }
             .getOrDefault(RecordStatus.SUCCESS),
         errorMessage = getString(getColumnIndexOrThrow(COL_ERROR)),
         audioPath = getString(getColumnIndexOrThrow(COL_AUDIO_PATH)),
     )
+
+    private fun android.database.Cursor.getLongSafe(col: String): Long {
+        val idx = getColumnIndex(col)
+        return if (idx >= 0 && !isNull(idx)) getLong(idx) else 0L
+    }
+
+    private fun android.database.Cursor.getStringSafe(col: String): String {
+        val idx = getColumnIndex(col)
+        return if (idx >= 0 && !isNull(idx)) getString(idx).orEmpty() else ""
+    }
 
     private class HistoryDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
         override fun onConfigure(db: SQLiteDatabase) {
@@ -164,8 +184,13 @@ class HistoryRepository(
                     $COL_SOURCE_PKG TEXT NOT NULL,
                     $COL_SOURCE_APP TEXT NOT NULL,
                     $COL_DURATION_MS INTEGER NOT NULL,
+                    $COL_STOP_MS INTEGER NOT NULL DEFAULT 0,
+                    $COL_ENCODE_MS INTEGER NOT NULL DEFAULT 0,
                     $COL_ASR_MS INTEGER NOT NULL,
                     $COL_LLM_MS INTEGER NOT NULL,
+                    $COL_INSERT_MS INTEGER NOT NULL DEFAULT 0,
+                    $COL_TOTAL_WAIT_MS INTEGER NOT NULL DEFAULT 0,
+                    $COL_ASR_ENGINE TEXT NOT NULL DEFAULT '',
                     $COL_STATUS TEXT NOT NULL,
                     $COL_ERROR TEXT NOT NULL,
                     $COL_AUDIO_PATH TEXT
@@ -176,13 +201,22 @@ class HistoryRepository(
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            // 初始版本无需迁移
+            if (oldVersion < 2) {
+                val alters = listOf(
+                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_STOP_MS INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_ENCODE_MS INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_INSERT_MS INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_TOTAL_WAIT_MS INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE $TABLE_NAME ADD COLUMN $COL_ASR_ENGINE TEXT NOT NULL DEFAULT ''",
+                )
+                alters.forEach { sql -> runCatching { db.execSQL(sql) } }
+            }
         }
     }
 
     companion object {
         private const val DB_NAME = "voxen_history.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_NAME = "dictation_history"
 
         private const val COL_ID = "id"
@@ -194,8 +228,13 @@ class HistoryRepository(
         private const val COL_SOURCE_PKG = "source_package"
         private const val COL_SOURCE_APP = "source_app"
         private const val COL_DURATION_MS = "duration_ms"
-        private const val COL_ASR_MS = "asr_latency_ms"
-        private const val COL_LLM_MS = "llm_latency_ms"
+        private const val COL_STOP_MS = "stop_ms"
+        private const val COL_ENCODE_MS = "encode_ms"
+        private const val COL_ASR_MS = "asr_ms"
+        private const val COL_LLM_MS = "llm_ms"
+        private const val COL_INSERT_MS = "insert_ms"
+        private const val COL_TOTAL_WAIT_MS = "total_wait_ms"
+        private const val COL_ASR_ENGINE = "asr_engine"
         private const val COL_STATUS = "status"
         private const val COL_ERROR = "error_message"
         private const val COL_AUDIO_PATH = "audio_path"

@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,6 +40,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxen.app.core.model.AppSettings
 import com.voxen.app.core.model.AsrProtocol
 import com.voxen.app.core.model.BuiltInModes
@@ -49,6 +51,8 @@ import com.voxen.app.core.model.ThemeMode
 import com.voxen.app.core.storage.SettingsRepository
 import com.voxen.app.engine.ConnectionCheckResult
 import com.voxen.app.engine.ConnectionTester
+import com.voxen.app.engine.LocalModelState
+import com.voxen.app.engine.OnDeviceSenseVoiceEngine
 import com.voxen.app.ui.components.VoxenCard
 import com.voxen.app.ui.components.VoxenPrimaryPillButton
 import com.voxen.app.ui.components.VoxenSecondaryPillButton
@@ -59,11 +63,13 @@ import com.voxen.app.ui.components.VoxenTextField
 import com.voxen.app.ui.hyperos.HyperOsPermissionHelper
 import com.voxen.app.ui.theme.VoxenPalette
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
     settingsRepository: SettingsRepository,
+    localSenseVoiceEngine: OnDeviceSenseVoiceEngine,
     onOpenOnboarding: () -> Unit,
 ) {
     val palette = VoxenPalette.current
@@ -94,7 +100,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             when (tab) {
-                0 -> ApiEnginesTab(settings, settingsRepository)
+                0 -> ApiEnginesTab(settings, settingsRepository, localSenseVoiceEngine)
                 1 -> ModesAndDictionaryTab(settings, settingsRepository)
                 2 -> InteractionAndPrivacyTab(settings, settingsRepository, onOpenOnboarding)
             }
@@ -106,29 +112,32 @@ fun SettingsScreen(
 private fun ApiEnginesTab(
     settings: AppSettings,
     settingsRepository: SettingsRepository,
+    localSenseVoiceEngine: OnDeviceSenseVoiceEngine,
 ) {
     val palette = VoxenPalette.current
     val scope = rememberCoroutineScope()
+    val localState by localSenseVoiceEngine.state.collectAsStateWithLifecycle()
 
     var asrTesting by remember { mutableStateOf(false) }
     var asrResult by remember { mutableStateOf<ConnectionCheckResult?>(null) }
     var llmTesting by remember { mutableStateOf(false) }
     var llmResult by remember { mutableStateOf<ConnectionCheckResult?>(null) }
 
-    // ASR 独立配置卡
+    // 1. ASR 独立配置卡
     VoxenSectionTitle(
         title = "语音识别引擎（ASR）",
-        subtitle = "与大模型完全解耦，支持真流式 WebSocket 与通用 OpenAI 兼容接口",
+        subtitle = "支持本机离线毫秒级识别、云端真流式（豆包 / 百炼）及通用兼容 HTTP",
     )
     VoxenCard {
-        Text("快速套用服务商预设", style = MaterialTheme.typography.labelMedium, color = palette.inkSecondary)
+        Text("极速预设一键切换", style = MaterialTheme.typography.labelMedium, color = palette.inkSecondary)
         Spacer(Modifier.height(8.dp))
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ProviderPresets.asrPresets.forEach { preset ->
-                val isCurrent = settings.asr.baseUrl.trim() == preset.baseUrl && settings.asr.model.trim() == preset.model
+                val isCurrent = settings.asr.protocol == preset.protocol &&
+                    (preset.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX || settings.asr.model.trim() == preset.model)
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
@@ -147,6 +156,9 @@ private fun ApiEnginesTab(
                                         ),
                                     )
                                 }
+                                if (preset.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && localSenseVoiceEngine.isModelReady()) {
+                                    localSenseVoiceEngine.warmUp(preset.language)
+                                }
                             }
                         }
                         .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -162,7 +174,7 @@ private fun ApiEnginesTab(
         }
 
         Spacer(Modifier.height(14.dp))
-        Text("传输协议", style = MaterialTheme.typography.labelMedium, color = palette.inkSecondary)
+        Text("识别架构协议", style = MaterialTheme.typography.labelMedium, color = palette.inkSecondary)
         Spacer(Modifier.height(6.dp))
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             AsrProtocol.entries.forEach { proto ->
@@ -170,14 +182,15 @@ private fun ApiEnginesTab(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(13.dp))
                         .background(if (selected) palette.surfaceSubtle else palette.canvas)
                         .border(
                             width = if (selected) 1.dp else 0.5.dp,
                             color = if (selected) palette.inkPrimary else palette.hairline,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(13.dp),
                         )
                         .clickable {
+                            asrResult = null
                             scope.launch {
                                 settingsRepository.update { it.copy(asr = it.asr.copy(protocol = proto)) }
                             }
@@ -198,43 +211,114 @@ private fun ApiEnginesTab(
         }
 
         Spacer(Modifier.height(14.dp))
-        VoxenTextField(
-            label = "Base URL",
-            value = settings.asr.baseUrl,
-            onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(baseUrl = v)) } } },
-            placeholder = "https://api.siliconflow.cn/v1",
-        )
-        Spacer(Modifier.height(12.dp))
-        VoxenTextField(
-            label = "API Key（硬件级 AES-256 加密保存）",
-            value = settings.asr.apiKey,
-            onValueChange = { v -> scope.launch { settingsRepository.updateAsrApiKey(v) } },
-            placeholder = "sk-...",
-            secret = true,
-        )
-        Spacer(Modifier.height(12.dp))
-        VoxenTextField(
-            label = "识别模型名称",
-            value = settings.asr.model,
-            onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(model = v)) } } },
-            placeholder = "FunAudioLLM/SenseVoiceSmall",
-        )
-        Spacer(Modifier.height(12.dp))
-        VoxenTextField(
-            label = "主要语言代码（留空为自动检测）",
-            value = settings.asr.language,
-            onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(language = v)) } } },
-            placeholder = "zh / en / 留空自动识别",
-        )
 
-        Spacer(Modifier.height(14.dp))
+        when (settings.asr.protocol) {
+            AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
+                LocalSenseVoicePanel(
+                    state = localState,
+                    language = settings.asr.language,
+                    onLanguageChange = { lang ->
+                        scope.launch {
+                            settingsRepository.update { it.copy(asr = it.asr.copy(language = lang)) }
+                        }
+                    },
+                    onDownload = { localSenseVoiceEngine.startDownloadInBackground() },
+                    onDelete = { scope.launch { localSenseVoiceEngine.deleteModel() } },
+                )
+            }
+
+            AsrProtocol.DOUBAO_STREAMING_WS -> {
+                VoxenTextField(
+                    label = "豆包 WebSocket 地址",
+                    value = settings.asr.baseUrl,
+                    onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(baseUrl = v)) } } },
+                    placeholder = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel",
+                )
+                Spacer(Modifier.height(10.dp))
+                VoxenTextField(
+                    label = "App ID（X-Api-App-Key，加密保存）",
+                    value = settings.asr.appId,
+                    onValueChange = { v -> scope.launch { settingsRepository.updateAsrAppId(v) } },
+                    placeholder = "火山引擎控制台语音应用 App ID",
+                    secret = true,
+                )
+                Spacer(Modifier.height(10.dp))
+                VoxenTextField(
+                    label = "Access Key（X-Api-Access-Key，加密保存）",
+                    value = settings.asr.apiKey,
+                    onValueChange = { v -> scope.launch { settingsRepository.updateAsrApiKey(v) } },
+                    placeholder = "火山引擎控制台 Access Token",
+                    secret = true,
+                )
+                Spacer(Modifier.height(10.dp))
+                VoxenTextField(
+                    label = "Resource ID（Seed 2.0 可改 volc.seedasr.sauc.duration）",
+                    value = settings.asr.model,
+                    onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(model = v)) } } },
+                    placeholder = "volc.bigasr.sauc.duration",
+                )
+                Spacer(Modifier.height(8.dp))
+                VoxenSwitchRow(
+                    title = "开启豆包原生口语顺滑（enable_ddc）",
+                    subtitle = "流式识别直接去除口头禅与重复，搭配下方选项可 0 等待跳过二次大模型",
+                    checked = settings.asr.enableDoubaoSmoothDdc,
+                    onCheckedChange = { c ->
+                        scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(enableDoubaoSmoothDdc = c)) } }
+                    },
+                )
+            }
+
+            else -> {
+                VoxenTextField(
+                    label = "Base URL",
+                    value = settings.asr.baseUrl,
+                    onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(baseUrl = v)) } } },
+                    placeholder = "https://api.siliconflow.cn/v1",
+                )
+                Spacer(Modifier.height(10.dp))
+                VoxenTextField(
+                    label = "API Key（硬件级 AES-256 加密保存）",
+                    value = settings.asr.apiKey,
+                    onValueChange = { v -> scope.launch { settingsRepository.updateAsrApiKey(v) } },
+                    placeholder = "sk-...",
+                    secret = true,
+                )
+                Spacer(Modifier.height(10.dp))
+                VoxenTextField(
+                    label = "识别模型名称",
+                    value = settings.asr.model,
+                    onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(model = v)) } } },
+                    placeholder = "FunAudioLLM/SenseVoiceSmall",
+                )
+                Spacer(Modifier.height(10.dp))
+                VoxenTextField(
+                    label = "主要语言代码（留空为自动检测）",
+                    value = settings.asr.language,
+                    onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(language = v)) } } },
+                    placeholder = "zh / en / auto",
+                )
+                if (settings.asr.protocol == AsrProtocol.OPENAI_COMPAT_HTTP) {
+                    Spacer(Modifier.height(6.dp))
+                    VoxenSwitchRow(
+                        title = "上传前硬件压缩为 AAC（体积直降 ~88%）",
+                        subtitle = "显著降低 5G/VPN 下大语音包上传耗时，同时自动规避硅基流动 400 双传",
+                        checked = settings.asr.compressBatchAudio,
+                        onCheckedChange = { c ->
+                            scope.launch { settingsRepository.update { it.copy(asr = it.asr.copy(compressBatchAudio = c)) } }
+                        },
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
         VoxenSecondaryPillButton(
-            text = "测试语音识别连通性",
+            text = if (settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX) "检测并热加载本地模型" else "测试语音识别连通性",
             loading = asrTesting,
             onClick = {
                 asrTesting = true
                 scope.launch {
-                    asrResult = ConnectionTester.testAsr(settingsRepository.snapshot().asr)
+                    asrResult = ConnectionTester.testAsr(settingsRepository.snapshot().asr, localSenseVoiceEngine)
                     asrTesting = false
                 }
             },
@@ -250,15 +334,15 @@ private fun ApiEnginesTab(
         }
     }
 
-    // LLM 独立配置卡
+    // 2. LLM 独立配置卡
     VoxenSectionTitle(
         title = "AI 文本处理引擎（LLM）",
-        subtitle = "负责轻度纠错与需求整理；DeepSeek 效果极佳且几乎零成本",
+        subtitle = "支持轻度纠错极速分流与短句零等待直出；需求整理适合 DeepSeek",
     )
     VoxenCard {
         VoxenSwitchRow(
             title = "启用 AI 文本后处理",
-            subtitle = "关闭后将直接填入语音识别原始结果",
+            subtitle = "关闭后全程 0ms 等待，直接填入语音识别结果",
             checked = settings.llm.enabled,
             onCheckedChange = { checked ->
                 scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(enabled = checked)) } }
@@ -312,7 +396,7 @@ private fun ApiEnginesTab(
                 onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(baseUrl = v)) } } },
                 placeholder = "https://api.deepseek.com/v1",
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
             VoxenTextField(
                 label = "大模型 API Key",
                 value = settings.llm.apiKey,
@@ -320,17 +404,50 @@ private fun ApiEnginesTab(
                 placeholder = "sk-...",
                 secret = true,
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
             VoxenTextField(
-                label = "模型名称",
+                label = "主模型名称（用于需求整理及默认纠错）",
                 value = settings.llm.model,
                 onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(model = v)) } } },
                 placeholder = "deepseek-chat",
             )
+            Spacer(Modifier.height(10.dp))
+            VoxenTextField(
+                label = "轻度纠错专用快模型（可选，留空同主模型）",
+                value = settings.llm.lightEditFastModel,
+                onValueChange = { v -> scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(lightEditFastModel = v)) } } },
+                placeholder = "同服务商下更快的轻量模型，如 qwen-turbo",
+            )
+
+            Spacer(Modifier.height(12.dp))
+            Text("短句极速直出（轻度纠错下无口头禅时跳过大模型）", style = MaterialTheme.typography.labelMedium, color = palette.inkSecondary)
+            Spacer(Modifier.height(6.dp))
+            val thresholds = listOf(0, 6, 8, 12)
+            val labels = listOf("关闭", "≤6字", "≤8字", "≤12字")
+            val selThreshold = thresholds.indexOf(settings.llm.shortUtteranceFastBypassChars).coerceAtLeast(0)
+            VoxenSegmentedBar(
+                items = labels,
+                selectedIndex = selThreshold,
+                onSelect = { idx ->
+                    val chosen = thresholds[idx]
+                    scope.launch {
+                        settingsRepository.update { it.copy(llm = it.llm.copy(shortUtteranceFastBypassChars = chosen)) }
+                    }
+                },
+            )
+
             Spacer(Modifier.height(8.dp))
             VoxenSwitchRow(
-                title = "自动关闭深度思考（降低延迟）",
-                subtitle = "对 Qwen3 / GPT-OSS 等模型禁用隐藏推理链，并过滤 <think> 输出",
+                title = "豆包顺滑流式下跳过二次大模型",
+                subtitle = "使用豆包流式 ASR（enable_ddc）做轻度纠错时直接秒速上屏，媲美网易叭哥说",
+                checked = settings.llm.bypassLlmForSmoothAsr,
+                onCheckedChange = { c ->
+                    scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(bypassLlmForSmoothAsr = c)) } }
+                },
+            )
+            VoxenSwitchRow(
+                title = "自动关闭推理模型隐藏思考链",
+                subtitle = "仅对 Qwen3 / GPT-OSS 等思考型模型生效，不影响普通模型",
                 checked = settings.llm.disableThinking,
                 onCheckedChange = { c ->
                     scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(disableThinking = c)) } }
@@ -338,12 +455,13 @@ private fun ApiEnginesTab(
             )
             VoxenSwitchRow(
                 title = "大模型超时时自动回退原文",
-                subtitle = "开启则直接填入语音原文；关闭则保留本地录音并弹出重试按钮",
+                subtitle = "防止晚高峰阻塞：超时立即先填入语音识别结果",
                 checked = settings.llm.fallbackToRawOnFailure,
                 onCheckedChange = { c ->
                     scope.launch { settingsRepository.update { it.copy(llm = it.llm.copy(fallbackToRawOnFailure = c)) } }
                 },
             )
+
             Spacer(Modifier.height(10.dp))
             VoxenSecondaryPillButton(
                 text = "测试大模型连通性",
@@ -369,13 +487,101 @@ private fun ApiEnginesTab(
     }
 
     VoxenCard(contentPadding = PaddingValues(14.dp)) {
-        Text("搭配小贴士", style = MaterialTheme.typography.labelLarge, color = palette.inkPrimary)
+        Text("速度调优建议", style = MaterialTheme.typography.labelLarge, color = palette.inkPrimary)
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "DeepSeek 仅支持纯文本大模型（极适合轻度纠错与需求整理），不提供语音识别接口。零成本国内直连推荐：语音识别选「硅基流动 · SenseVoiceSmall（免费）」，AI 处理选「DeepSeek」或同账号免费的「硅基流动 Qwen2.5-7B」。追求极速流式推荐「阿里百炼 Qwen3-ASR 真流式」。",
+            text = "• 最快永久 0 元组合：语音识别选「本机离线 · SenseVoice」（一键下载 ~228MB 后停说 ~150ms 出字，无视 VPN）+ 轻度纠错选短句直出或智谱免费 glm-4-flash。\n" +
+                "• 云端真流式天花板：选「火山豆包流式 ASR 2.0」开启顺滑，轻度纠错零二次等待；长口述「需求整理」交给 DeepSeek。",
             style = MaterialTheme.typography.bodySmall,
             color = palette.inkSecondary,
         )
+    }
+}
+
+@Composable
+private fun LocalSenseVoicePanel(
+    state: LocalModelState,
+    language: String,
+    onLanguageChange: (String) -> Unit,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val palette = VoxenPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.canvas)
+            .border(0.5.dp, palette.hairline, RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "SenseVoiceSmall INT8（中/英/粤/日/韩 · 约 228MB）",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkPrimary,
+        )
+        when (state) {
+            LocalModelState.NotDownloaded -> {
+                Text(
+                    text = "首次使用需从国内高速镜像下载离线权重到本机，此后彻底离线毫秒级识别，0 排队、0 流量、永久免费。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                VoxenPrimaryPillButton(
+                    text = "一键下载本地离线模型",
+                    onClick = onDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            is LocalModelState.Downloading -> {
+                val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
+                Text(
+                    text = "正在下载 ${state.currentFile} · $pct%（${"%.1f".format(Locale.US, state.downloadedMb)} / ${"%.1f".format(Locale.US, state.totalMb)} MB）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkPrimary,
+                )
+                LinearProgressIndicator(
+                    progress = { state.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape),
+                    color = palette.accentFill,
+                    trackColor = palette.surfacePressed,
+                )
+            }
+            is LocalModelState.Ready -> {
+                Text(
+                    text = "离线模型已就绪（占用 ${"%.1f".format(Locale.US, state.totalMb)} MB${if (state.warmedUp) " · 已热加载" else ""}）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.successGreen,
+                    fontWeight = FontWeight.Medium,
+                )
+                val langs = listOf("auto" to "中英自动", "zh" to "中文优先", "en" to "英文")
+                val curIdx = langs.indexOfFirst { it.first == language }.coerceAtLeast(0)
+                VoxenSegmentedBar(
+                    items = langs.map { it.second },
+                    selectedIndex = curIdx,
+                    onSelect = { idx -> onLanguageChange(langs[idx].first) },
+                )
+                VoxenSecondaryPillButton(
+                    text = "删除本地模型释放空间",
+                    textColor = palette.dangerRed,
+                    onClick = onDelete,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            is LocalModelState.Error -> {
+                Text(text = state.message, style = MaterialTheme.typography.bodySmall, color = palette.dangerRed)
+                VoxenPrimaryPillButton(
+                    text = "重新下载离线模型",
+                    onClick = onDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 }
 
@@ -396,7 +602,7 @@ private fun ModesAndDictionaryTab(
 
     VoxenSectionTitle(
         title = "处理模式与提示词",
-        subtitle = "点击任意模式可自定义系统提示词；长按悬浮球可快速切换",
+        subtitle = "点击任意模式可编辑系统提示词或开启跳过大模型直出；长按悬浮球可快切",
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -423,6 +629,17 @@ private fun ModesAndDictionaryTab(
                                         .clip(CircleShape)
                                         .background(palette.accentFill)
                                         .padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                            if (mode.bypassLlm) {
+                                Text(
+                                    text = "0ms直出",
+                                    fontSize = 11.sp,
+                                    color = palette.successGreen,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(palette.surfaceSubtle)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -459,7 +676,7 @@ private fun ModesAndDictionaryTab(
 
                     VoxenSwitchRow(
                         title = "跳过大模型，直接输出识别原文",
-                        subtitle = "零额外延迟（仍会执行本地错词替换表）",
+                        subtitle = "零额外延迟（仍执行本地错词替换表）",
                         checked = mode.bypassLlm,
                         onCheckedChange = { skip ->
                             scope.launch {
@@ -484,7 +701,7 @@ private fun ModesAndDictionaryTab(
                             },
                             placeholder = "输入该模式的文本处理规则…",
                             singleLine = false,
-                            minLines = 5,
+                            minLines = 4,
                         )
                     }
 
@@ -505,9 +722,10 @@ private fun ModesAndDictionaryTab(
                                 text = "恢复默认提示词",
                                 onClick = {
                                     val def = BuiltInModes.defaultPromptFor(mode.id) ?: return@VoxenSecondaryPillButton
+                                    val defaultBypass = mode.id == BuiltInModes.FAITHFUL_ID
                                     scope.launch {
                                         settingsRepository.update { cur ->
-                                            cur.copy(modes = cur.modes.map { if (it.id == mode.id) it.copy(systemPrompt = def, bypassLlm = false) else it })
+                                            cur.copy(modes = cur.modes.map { if (it.id == mode.id) it.copy(systemPrompt = def, bypassLlm = defaultBypass) else it })
                                         }
                                         Toast.makeText(context, "已恢复默认提示词", Toast.LENGTH_SHORT).show()
                                     }
@@ -557,10 +775,9 @@ private fun ModesAndDictionaryTab(
         modifier = Modifier.fillMaxWidth(),
     )
 
-    // 专业术语词典
     VoxenSectionTitle(
         title = "专业术语词典",
-        subtitle = "录入人名、产品名与中英文专有名词（如 Antigravity、Codex、HyperOS），同时提升识别与纠错准确度",
+        subtitle = "录入高频人名与中英专有名词，同时注入语音识别与 AI 纠错上下文",
     )
     VoxenCard {
         Row(
@@ -569,7 +786,7 @@ private fun ModesAndDictionaryTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             VoxenTextField(
-                label = "添加术语（支持逗号分隔批量添加）",
+                label = "添加术语（逗号分隔可批量录入）",
                 value = newTerm,
                 onValueChange = { newTerm = it },
                 placeholder = "Antigravity, Codex, HyperOS",
@@ -619,10 +836,9 @@ private fun ModesAndDictionaryTab(
         }
     }
 
-    // 确定性错词替换表
     VoxenSectionTitle(
         title = "确定性错词替换",
-        subtitle = "语音总把某个词识别错？在这里设定固定替换规则，每次输出自动纠偏",
+        subtitle = "本地零延迟精准纠偏固定错字（如 叭哥→叭哥说 / 反重力→Antigravity）",
     )
     VoxenCard {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -708,13 +924,13 @@ private fun InteractionAndPrivacyTab(
     VoxenCard {
         VoxenSwitchRow(
             title = "仅在输入时自动出现",
-            subtitle = "点击输入框自动浮现，收起键盘或无输入需求时自动隐藏",
+            subtitle = "点击输入框弹出 44dp，2.5 秒后轻盈缩回 34dp；收起键盘自动隐藏",
             checked = settings.showOnlyWhenInputFocused,
             onCheckedChange = { v -> scope.launch { settingsRepository.update { it.copy(showOnlyWhenInputFocused = v) } } },
         )
         VoxenSwitchRow(
             title = "细腻震动反馈",
-            subtitle = "开始录音、结束、填入成功与长按切模式时轻震提示",
+            subtitle = "录音开始、结束、填入成功与长按切模式时轻震提示",
             checked = settings.hapticFeedback,
             onCheckedChange = { v -> scope.launch { settingsRepository.update { it.copy(hapticFeedback = v) } } },
         )
@@ -741,7 +957,7 @@ private fun InteractionAndPrivacyTab(
     VoxenCard {
         VoxenSwitchRow(
             title = "严格零剪贴板模式",
-            subtitle = "Android 13+ 默认使用无障碍光标直填；开启后彻底禁用任何剪贴板降级",
+            subtitle = "Android 13+ 默认无障碍光标直填；开启后彻底禁用任何剪贴板降级",
             checked = settings.neverUseClipboard,
             onCheckedChange = { v -> scope.launch { settingsRepository.update { it.copy(neverUseClipboard = v) } } },
         )
@@ -752,8 +968,8 @@ private fun InteractionAndPrivacyTab(
             onCheckedChange = { v -> scope.launch { settingsRepository.update { it.copy(blockSensitiveApps = v) } } },
         )
         VoxenSwitchRow(
-            title = "保存本地转录历史",
-            subtitle = "仅存本机 SQLite 数据库；关闭后仍保留失败录音以支持当次重试",
+            title = "保存本地转录历史与耗时诊断",
+            subtitle = "仅存本机加密私有空间，无任何云端上传或统计",
             checked = settings.saveHistory,
             onCheckedChange = { v -> scope.launch { settingsRepository.update { it.copy(saveHistory = v) } } },
         )

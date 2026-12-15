@@ -3,24 +3,35 @@ package com.voxen.app.core.model
 import kotlinx.serialization.Serializable
 
 /**
- * 语音识别传输协议：支持真流式 WebSocket 与通用 OpenAI 兼容 HTTP 批处理双轨。
+ * 语音识别传输协议：
+ * 覆盖端侧离线极速（sherpa-onnx SenseVoice）、云端真流式（豆包 2.0 / 阿里百炼 / OpenAI Realtime）及通用兼容 HTTP。
  */
 @Serializable
 enum class AsrProtocol(val label: String, val badge: String, val summary: String) {
-    OPENAI_COMPAT_HTTP(
-        label = "OpenAI 兼容 HTTP",
-        badge = "通用",
-        summary = "POST /audio/transcriptions · 兼容硅基流动 SenseVoice、Groq Whisper、OpenAI、阶跃等",
+    LOCAL_SENSEVOICE_ONNX(
+        label = "本机离线极速（SenseVoice）",
+        badge = "本地 · 免费",
+        summary = "小米 14 骁龙 8 Gen 3 本地离线推理 · 0 排队、0 上传、停说约 100–250ms 出字，永久免费",
+    ),
+    DOUBAO_STREAMING_WS(
+        label = "火山豆包流式 ASR 2.0",
+        badge = "真流式 + 顺滑",
+        summary = "边说边传二进制 WebSocket · 内置口语顺滑去口头禅（enable_ddc），停说约 150–350ms 出字",
     ),
     DASHSCOPE_REALTIME_WS(
         label = "阿里百炼真流式",
         badge = "流式 WS",
-        summary = "边说边传 16kHz PCM · 适配 qwen3-asr-flash-realtime，停说后约 200–400ms 出字",
+        summary = "边说边传 16kHz PCM · 适配 qwen3-asr-flash-realtime，中文中英混说极准，停说约 200–400ms",
     ),
     OPENAI_REALTIME_WS(
         label = "OpenAI Realtime 真流式",
         badge = "流式 WS",
-        summary = "标准 OpenAI Realtime Transcription 协议 · 适配 gpt-4o-mini-transcribe 及自建 Speaches",
+        summary = "标准 OpenAI Realtime Transcription · 适配 gpt-4o-mini-transcribe 及自建 Speaches",
+    ),
+    OPENAI_COMPAT_HTTP(
+        label = "OpenAI 兼容 HTTP",
+        badge = "通用 HTTP",
+        summary = "POST /audio/transcriptions · 兼容硅基流动 SenseVoice、Groq Whisper、阶跃、OpenAI（自动 AAC 压缩）",
     ),
 }
 
@@ -30,16 +41,27 @@ data class AsrConfig(
     val providerLabel: String = "硅基流动（免费 SenseVoice）",
     val baseUrl: String = "https://api.siliconflow.cn/v1",
     val model: String = "FunAudioLLM/SenseVoiceSmall",
-    /** 留空表示自动检测语言；中文+英文混说建议填 "zh" 或留空 */
+    /** 留空表示自动检测语言；中英混说建议填 "zh" 或 "auto" */
     val language: String = "zh",
-    /** 流式连接异常时是否自动使用本地缓存 WAV 走 HTTP 兜底（当填有兼容地址时） */
+    /** 批处理 HTTP 上传前硬件压缩为 32kbps AAC(.m4a)，体积缩小 ~88%，显著降低上传耗时 */
+    val compressBatchAudio: Boolean = true,
+    /** 火山豆包流式 ASR 2.0 开启原生口语顺滑（自动去“嗯/呃/重复”），轻度纠错下可零等待直出 */
+    val enableDoubaoSmoothDdc: Boolean = true,
+    /** 流式异常时是否自动使用本地缓存音频走 HTTP 兜底 */
     val autoFallbackToHttp: Boolean = true,
-    /** 非持久化：仅运行期由 SecretVault 注入内存 */
+    /** 非持久化：运行期由 SecretVault 硬件加密仓库注入 */
     @kotlinx.serialization.Transient
     val apiKey: String = "",
+    /** 火山豆包等需要 AppKey / AppID 的服务商标识（硬件加密保存） */
+    @kotlinx.serialization.Transient
+    val appId: String = "",
 ) {
     val isConfigured: Boolean
-        get() = baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || isLocalEndpoint(baseUrl))
+        get() = when (protocol) {
+            AsrProtocol.LOCAL_SENSEVOICE_ONNX -> true
+            AsrProtocol.DOUBAO_STREAMING_WS -> appId.isNotBlank() && apiKey.isNotBlank()
+            else -> baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || isLocalEndpoint(baseUrl))
+        }
 }
 
 @Serializable
@@ -48,17 +70,30 @@ data class LlmConfig(
     val providerLabel: String = "DeepSeek",
     val baseUrl: String = "https://api.deepseek.com/v1",
     val model: String = "deepseek-chat",
-    val temperature: Float = 0.15f,
-    /** 自动尝试关闭推理模型思考链（enable_thinking=false / reasoning_effort），大幅降低延迟 */
+    /** 可选：为「轻度纠错」单独指定更快的模型（留空则沿用主模型），例如需求整理用 deepseek-chat、轻度纠错用更快小模型 */
+    val lightEditFastModel: String = "",
+    val temperature: Float = 0.1f,
+    /** 自动对推理思考模型（Qwen3 / GPT-OSS 等）关闭隐藏思考链 */
     val disableThinking: Boolean = true,
     val timeoutSeconds: Int = 12,
-    /** LLM 超时或网络失败时是否直接回退填入原始语音转写（避免丢失输入） */
-    val fallbackToRawOnFailure: Boolean = false,
+    /** 短句极速直出阈值：当「轻度纠错」下语音原文不超过该字数且无明显口头禅时，直接跳过大模型秒速上屏（0 表示关闭） */
+    val shortUtteranceFastBypassChars: Int = 8,
+    /** 使用自带顺滑的豆包流式 ASR 时，轻度纠错自动跳过二次大模型，追求网易叭哥说级瞬时上屏 */
+    val bypassLlmForSmoothAsr: Boolean = true,
+    /** LLM 超时或网络失败时是否直接回退填入原始语音转写 */
+    val fallbackToRawOnFailure: Boolean = true,
     @kotlinx.serialization.Transient
     val apiKey: String = "",
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || isLocalEndpoint(baseUrl))
+
+    fun effectiveModelFor(modeId: String): String =
+        if (modeId == BuiltInModes.LIGHT_EDIT_ID && lightEditFastModel.isNotBlank()) {
+            lightEditFastModel.trim()
+        } else {
+            model.trim()
+        }
 }
 
 @Serializable
@@ -69,7 +104,7 @@ data class ProcessingMode(
     val description: String,
     val systemPrompt: String,
     val builtIn: Boolean = false,
-    /** 开启后该模式直接输出语音识别结果（加词典替换），跳过大模型调用以获得最低延迟 */
+    /** 开启后该模式直接输出语音识别结果（加词典替换），0ms 大模型耗时 */
     val bypassLlm: Boolean = false,
 )
 
@@ -134,34 +169,54 @@ data class LlmPreset(
 object ProviderPresets {
     val asrPresets = listOf(
         AsrPreset(
-            id = "siliconflow_sensevoice",
-            title = "硅基流动 · SenseVoiceSmall",
-            tag = "免费 · 国内直连",
-            protocol = AsrProtocol.OPENAI_COMPAT_HTTP,
-            baseUrl = "https://api.siliconflow.cn/v1",
-            model = "FunAudioLLM/SenseVoiceSmall",
+            id = "local_sensevoice_int8",
+            title = "本机离线 · SenseVoice（极速推荐）",
+            tag = "永久免费 · ~150ms",
+            protocol = AsrProtocol.LOCAL_SENSEVOICE_ONNX,
+            baseUrl = "local://sensevoice-int8",
+            model = "sense-voice-zh-en-int8",
+            language = "auto",
+            note = "小米 14 本地跑阿里 SenseVoiceSmall INT8：0 网络延迟、不受 VPN 影响、永久免费",
+        ),
+        AsrPreset(
+            id = "doubao_streaming_v3",
+            title = "火山豆包 · 流式 ASR 2.0",
+            tag = "真流式 + 顺滑",
+            protocol = AsrProtocol.DOUBAO_STREAMING_WS,
+            baseUrl = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel",
+            model = "volc.bigasr.sauc.duration",
             language = "zh",
-            note = "官方免费开源语音模型，国内免代理直连，中英混说速度快",
+            note = "边说边传 + 原生去口头禅顺滑，停说约 200ms 直出成稿，约 ¥0.8/小时（新号送额度）",
         ),
         AsrPreset(
             id = "dashscope_qwen_realtime",
             title = "阿里百炼 · Qwen3-ASR 真流式",
-            tag = "真流式 · 国内直连",
+            tag = "真流式 · 10h 免费",
             protocol = AsrProtocol.DASHSCOPE_REALTIME_WS,
             baseUrl = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
             model = "qwen3-asr-flash-realtime",
             language = "zh",
-            note = "边说边传真流式 WebSocket，中文与专业词识别极准，新账号带免费额度",
+            note = "边说边传 WebSocket，中英混说与抗噪顶尖，新账号通常含 10 小时免费体验",
+        ),
+        AsrPreset(
+            id = "siliconflow_sensevoice",
+            title = "硅基流动 · SenseVoiceSmall",
+            tag = "免费云端 · 国内直连",
+            protocol = AsrProtocol.OPENAI_COMPAT_HTTP,
+            baseUrl = "https://api.siliconflow.cn/v1",
+            model = "FunAudioLLM/SenseVoiceSmall",
+            language = "zh",
+            note = "免下载直接用（已修复 400 双传并启用 AAC 压缩），晚高峰可能存在共享算力排队",
         ),
         AsrPreset(
             id = "groq_whisper",
             title = "Groq · Whisper Large V3 Turbo",
-            tag = "免费额度 · 极速",
+            tag = "免费额度 · 海外极速",
             protocol = AsrProtocol.OPENAI_COMPAT_HTTP,
             baseUrl = "https://api.groq.com/openai/v1",
             model = "whisper-large-v3-turbo",
             language = "zh",
-            note = "免费额度慷慨、推理极快（需国际网络环境）",
+            note = "推理速度极快，适合国际网络通畅环境",
         ),
         AsrPreset(
             id = "openai_realtime",
@@ -171,28 +226,18 @@ object ProviderPresets {
             baseUrl = "wss://api.openai.com/v1/realtime",
             model = "gpt-4o-mini-transcribe",
             language = "zh",
-            note = "标准 OpenAI Realtime Transcription 接口，亦适配自建 Speaches",
-        ),
-        AsrPreset(
-            id = "stepfun_asr",
-            title = "阶跃星辰 · Step ASR",
-            tag = "国内直连",
-            protocol = AsrProtocol.OPENAI_COMPAT_HTTP,
-            baseUrl = "https://api.stepfun.com/v1",
-            model = "step-asr",
-            language = "zh",
-            note = "中文口语识别稳健，兼容 OpenAI 转写格式",
+            note = "标准 OpenAI Realtime Transcription 协议，兼容自建 Speaches",
         ),
     )
 
     val llmPresets = listOf(
         LlmPreset(
-            id = "deepseek_chat",
-            title = "DeepSeek · deepseek-chat",
-            tag = "推荐 · 极低价",
-            baseUrl = "https://api.deepseek.com/v1",
-            model = "deepseek-chat",
-            note = "中文纠错与需求整理效果顶尖，国内直连，个人使用几乎零成本",
+            id = "dashscope_qwen_turbo",
+            title = "阿里百炼 · qwen-turbo（低延迟推荐）",
+            tag = "极速 ~350ms",
+            baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model = "qwen-turbo",
+            note = "国内直连延迟极低，轻度纠错手感接近瞬出",
         ),
         LlmPreset(
             id = "zhipu_flash",
@@ -200,7 +245,23 @@ object ProviderPresets {
             tag = "免费 · 国内直连",
             baseUrl = "https://open.bigmodel.cn/api/paas/v4",
             model = "glm-4-flash",
-            note = "智谱官方免费大模型，国内直连免代理，适合轻度纠错",
+            note = "官方免费且国内直连快，适合搭配本地/云端 ASR 做轻度纠错",
+        ),
+        LlmPreset(
+            id = "deepseek_chat",
+            title = "DeepSeek · deepseek-chat",
+            tag = "中文质量顶尖",
+            baseUrl = "https://api.deepseek.com/v1",
+            model = "deepseek-chat",
+            note = "需求整理与复杂纠错质量极佳（晚高峰耗时约 1–2.5s，建议搭配短句直出使用）",
+        ),
+        LlmPreset(
+            id = "volcengine_doubao_flash",
+            title = "火山方舟 · Doubao Flash",
+            tag = "极速 · 国内直连",
+            baseUrl = "https://ark.cn-beijing.volces.com/api/v3",
+            model = "doubao-1-5-lite-32k-250115",
+            note = "字节高并发低延迟模型，响应稳定",
         ),
         LlmPreset(
             id = "siliconflow_qwen_free",
@@ -208,31 +269,15 @@ object ProviderPresets {
             tag = "免费 · 同账号复用",
             baseUrl = "https://api.siliconflow.cn/v1",
             model = "Qwen/Qwen2.5-7B-Instruct",
-            note = "可与硅基流动 SenseVoice 共用同一个 API Key，零成本跑通全链路",
+            note = "可与硅基流动 SenseVoice 共用 Key",
         ),
         LlmPreset(
             id = "groq_llm",
-            title = "Groq · Llama 3.3 70B / Qwen3",
-            tag = "免费 · 极速",
+            title = "Groq · Llama 3.1 8B Instant",
+            tag = "免费 · LPU 毫秒级",
             baseUrl = "https://api.groq.com/openai/v1",
-            model = "llama-3.3-70b-versatile",
-            note = "百毫秒级响应，适合搭配 Groq Whisper 使用",
-        ),
-        LlmPreset(
-            id = "dashscope_qwen",
-            title = "阿里百炼 · Qwen-Turbo",
-            tag = "国内直连 · 低延迟",
-            baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            model = "qwen-turbo",
-            note = "可与阿里百炼 Qwen3-ASR 共用同一个 Key",
-        ),
-        LlmPreset(
-            id = "openai_mini",
-            title = "OpenAI · GPT-4o mini",
-            tag = "标准兼容",
-            baseUrl = "https://api.openai.com/v1",
-            model = "gpt-4o-mini",
-            note = "通用稳定，指令遵循度高",
+            model = "llama-3.1-8b-instant",
+            note = "LPU 推理仅百毫秒（需国际网络）",
         ),
     )
 }

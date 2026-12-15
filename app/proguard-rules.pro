@@ -1,4 +1,5 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep class com.voxen.app.core.model.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**

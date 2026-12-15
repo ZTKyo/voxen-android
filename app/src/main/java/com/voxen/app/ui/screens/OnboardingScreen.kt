@@ -214,11 +214,11 @@ private fun OnboardingWelcomeStep() {
     Box(
         modifier = Modifier
             .size(64.dp)
-            .clip(CircleShape)
+            .clip(RoundedCornerShape(18.dp))
             .background(palette.accentFill),
         contentAlignment = Alignment.Center,
     ) {
-        VoxenMark(modifier = Modifier.size(32.dp), color = palette.onAccentFill)
+        VoxenMark(modifier = Modifier.size(34.dp), color = palette.onAccentFill)
     }
     Spacer(Modifier.height(22.dp))
     Text(
@@ -396,15 +396,15 @@ private fun OnboardingQuickApiStep(
     onSaveKeys: (asrPresetId: String, asrKey: String, llmPresetId: String, llmKey: String) -> Unit,
 ) {
     val palette = VoxenPalette.current
-    var selectedAsrId by remember { mutableStateOf("siliconflow_sensevoice") }
+    var selectedAsrId by remember { mutableStateOf("local_sensevoice_int8") }
     var selectedLlmId by remember { mutableStateOf("deepseek_chat") }
     var asrKey by remember { mutableStateOf(settings.asr.apiKey) }
     var llmKey by remember { mutableStateOf(settings.llm.apiKey) }
 
-    Text("快速配置语音与 AI 接口", style = MaterialTheme.typography.headlineMedium, color = palette.inkPrimary)
+    Text("快速配置语音与 AI 引擎", style = MaterialTheme.typography.headlineMedium, color = palette.inkPrimary)
     Spacer(Modifier.height(8.dp))
     Text(
-        "语音识别与 AI 纠错完全解耦：例如用硅基流动免费 SenseVoice 做识别，搭配 DeepSeek 做中文纠错与需求整理。",
+        "推荐小米 14 优先启用「本机离线 SenseVoice」（永久免费、停说约 150ms 出字），或选用豆包/百炼真流式搭配 DeepSeek。",
         style = MaterialTheme.typography.bodyMedium,
         color = palette.inkSecondary,
     )
@@ -414,7 +414,7 @@ private fun OnboardingQuickApiStep(
         Text("① 语音识别（ASR）", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
         Spacer(Modifier.height(10.dp))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ProviderPresets.asrPresets.take(3).forEach { preset ->
+            ProviderPresets.asrPresets.take(4).forEach { preset ->
                 val chosen = preset.id == selectedAsrId
                 PresetOptionRow(
                     title = preset.title,
@@ -426,13 +426,21 @@ private fun OnboardingQuickApiStep(
             }
         }
         Spacer(Modifier.height(12.dp))
-        VoxenTextField(
-            label = "语音识别 API Key",
-            value = asrKey,
-            onValueChange = { asrKey = it },
-            placeholder = "sk-...",
-            secret = true,
-        )
+        if (selectedAsrId == "local_sensevoice_int8") {
+            Text(
+                text = "离线识别无需 API Key；进入首页后前往「配置 → 模型接口」点一次下载即可永久免费离线极速使用。",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.successGreen,
+            )
+        } else {
+            VoxenTextField(
+                label = "语音识别 API Key",
+                value = asrKey,
+                onValueChange = { asrKey = it },
+                placeholder = "sk-...（豆包可在配置页补充 App ID）",
+                secret = true,
+            )
+        }
     }
 
     Spacer(Modifier.height(14.dp))

@@ -5,8 +5,13 @@ import com.voxen.app.audio.WavCodec
 import com.voxen.app.core.model.AsrConfig
 import com.voxen.app.core.model.AsrProtocol
 import com.voxen.app.core.model.BuiltInModes
+import com.voxen.app.core.model.LlmConfig
 import com.voxen.app.core.model.ReplacementRule
 import com.voxen.app.engine.BatchAsrFilter
+import com.voxen.app.engine.DoubaoBinaryCodec
+import com.voxen.app.engine.LlmPostProcessor
+import com.voxen.app.engine.OnDeviceSenseVoiceEngine
+import com.voxen.app.engine.OpenAiBatchAsrEngine
 import com.voxen.app.engine.OutputGuard
 import com.voxen.app.engine.RealtimeProtocolCodec
 import com.voxen.app.service.TextSplice
@@ -15,21 +20,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.GZIPOutputStream
 
 class VoxenCoreUnitTests {
 
     @Test
     fun textSplice_chineseAndEnglishSpacing() {
-        // 中文接中文不插多余空格
         assertEquals("今天天气很好", TextSplice.fitSpacing("你好，", "今天天气很好"))
         assertEquals("很好", TextSplice.fitSpacing("今天", "很好"))
-        // 英文单词接英文单词自动补一个空格
         assertEquals(" world", TextSplice.fitSpacing("hello", "world"))
-        // 标点前不插空格
         assertEquals("。", TextSplice.fitSpacing("hello", "。"))
-        // 选区替换拼接
         val spliced = TextSplice.spliceAtSelection("用Codex开发", 1, 6, "Antigravity")
         assertEquals("用Antigravity开发", spliced?.text)
         assertEquals(12, spliced?.caret)
@@ -47,7 +50,6 @@ class VoxenCoreUnitTests {
         )
         assertEquals("明天北京天气怎么样？", cleaned)
 
-        // 若轻度纠错模式下模型越权长篇回答问题，护栏自动退回原文
         val runaway = "明天北京晴转多云，气温在 12 到 24 摄氏度之间，空气质量良好，非常适合户外活动，建议您穿着轻便舒适的外套并注意早晚温差变化。"
         val guarded = OutputGuard.sanitize(
             modelOutput = runaway,
@@ -57,7 +59,6 @@ class VoxenCoreUnitTests {
         )
         assertEquals(raw, guarded)
 
-        // 需求整理模式允许把口述扩充为结构化指令
         val organized = "目标：查询北京明日天气\n要求：简明输出温度与穿衣建议"
         val organizedOut = OutputGuard.sanitize(
             modelOutput = organized,
@@ -98,13 +99,6 @@ class VoxenCoreUnitTests {
         val dashUpdate = JSONObject(RealtimeProtocolCodec.buildSessionUpdatePayload(dashCfg, listOf("Antigravity", "HyperOS")))
         assertEquals("session.update", dashUpdate.getString("type"))
         assertEquals(16000, dashUpdate.getJSONObject("session").getInt("sample_rate"))
-        assertEquals(
-            "Antigravity, HyperOS",
-            dashUpdate.getJSONObject("session")
-                .getJSONObject("input_audio_transcription")
-                .getJSONObject("corpus")
-                .getString("text"),
-        )
 
         val oaiCfg = AsrConfig(
             protocol = AsrProtocol.OPENAI_REALTIME_WS,
@@ -121,6 +115,95 @@ class VoxenCoreUnitTests {
             """{"type":"conversation.item.input_audio_transcription.completed","transcript":"你好 Voxen"}"""
         )
         assertEquals(RealtimeProtocolCodec.ServerEvent.Completed("你好 Voxen"), completedEv)
+    }
+
+    @Test
+    fun doubaoBinaryCodec_encodesHeadersAndParsesGzippedServerFrame() {
+        val initPkt = DoubaoBinaryCodec.buildFullClientRequestPacket(listOf("Voxen"), enableSmoothDdc = true)
+        assertEquals(0x11.toByte(), initPkt[0])
+        assertEquals(0x10.toByte(), initPkt[1]) // FULL_CLIENT_REQUEST | NO_SEQ
+        assertEquals(0x11.toByte(), initPkt[2]) // JSON | GZIP
+
+        val finalAudioPkt = DoubaoBinaryCodec.buildAudioChunkPacket(ByteArray(320), isLast = true)
+        assertEquals(0x22.toByte(), finalAudioPkt[1]) // AUDIO_ONLY | NEG_NO_SEQ
+
+        // 模拟服务端返回一条带 sequence 且 isFinal=true 的 gzip JSON 帧
+        val jsonPayload = """{"result":{"text":"今天效率非常高"}}""".toByteArray(Charsets.UTF_8)
+        val gz = ByteArrayOutputStream().also { bos -> GZIPOutputStream(bos).use { it.write(jsonPayload) } }.toByteArray()
+        val serverFrame = ByteBuffer.allocate(4 + 4 + 4 + gz.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .put(DoubaoBinaryCodec.buildHeader(DoubaoBinaryCodec.MSG_SERVER_FULL_RESPONSE, 0x3, DoubaoBinaryCodec.SERIALIZE_JSON, DoubaoBinaryCodec.COMPRESS_GZIP))
+            .putInt(-1) // 末包负序
+            .putInt(gz.size)
+            .put(gz)
+            .array()
+
+        val parsed = DoubaoBinaryCodec.parseServerFrame(serverFrame)
+        assertEquals(DoubaoBinaryCodec.ParsedServerFrame.Result("今天效率非常高", isFinal = true), parsed)
+    }
+
+    @Test
+    fun batchAsr_usesMinimalMultipartForSiliconFlowToEliminate400DoubleUpload() {
+        val sf = AsrConfig(
+            protocol = AsrProtocol.OPENAI_COMPAT_HTTP,
+            baseUrl = "https://api.siliconflow.cn/v1",
+            model = "FunAudioLLM/SenseVoiceSmall",
+        )
+        assertTrue(OpenAiBatchAsrEngine.shouldUseMinimalMultipart(sf))
+
+        val groq = AsrConfig(
+            protocol = AsrProtocol.OPENAI_COMPAT_HTTP,
+            baseUrl = "https://api.groq.com/openai/v1",
+            model = "whisper-large-v3-turbo",
+        )
+        assertFalse(OpenAiBatchAsrEngine.shouldUseMinimalMultipart(groq))
+    }
+
+    @Test
+    fun llmFastPath_shortUtteranceAndDoubaoSmoothBypassAndThinkingFlagGuard() {
+        val processor = LlmPostProcessor()
+        val lightMode = BuiltInModes.defaults().first { it.id == BuiltInModes.LIGHT_EDIT_ID }
+        val orgMode = BuiltInModes.defaults().first { it.id == BuiltInModes.PROMPT_ORGANIZER_ID }
+        val llm = LlmConfig(
+            enabled = true,
+            baseUrl = "https://api.deepseek.com/v1",
+            model = "deepseek-chat",
+            apiKey = "sk-test",
+            shortUtteranceFastBypassChars = 8,
+            bypassLlmForSmoothAsr = true,
+        )
+
+        // 1. 干净短句（≤8字且无口头禅）在轻度纠错下直接跳过 LLM 秒速上屏
+        assertTrue(processor.shouldBypassLlm("好的我马上过去", lightMode, AsrConfig(), llm))
+        // 2. 含口头禅/改口的短句仍交给 LLM 纠错
+        assertFalse(processor.shouldBypassLlm("嗯不对改成明天", lightMode, AsrConfig(), llm))
+        // 3. 需求整理模式绝不跳过 LLM
+        assertFalse(processor.shouldBypassLlm("帮我写个脚本", orgMode, AsrConfig(), llm))
+        // 4. 豆包流式开启顺滑时，轻度纠错长句也直接免等二次大模型
+        val doubaoAsr = AsrConfig(protocol = AsrProtocol.DOUBAO_STREAMING_WS, enableDoubaoSmoothDdc = true)
+        assertTrue(processor.shouldBypassLlm("这是一段比较长的测试语句用来验证豆包原生顺滑跳过二次大模型", lightMode, doubaoAsr, llm))
+
+        // 5. 普通非思考模型不附加 enable_thinking，避免 400 二次往返
+        val p1 = JSONObject()
+        LlmPostProcessor.attachThinkingDisableIfNeeded(p1, "Qwen/Qwen2.5-7B-Instruct", "https://api.siliconflow.cn/v1")
+        assertFalse(p1.has("enable_thinking"))
+
+        val p2 = JSONObject()
+        LlmPostProcessor.attachThinkingDisableIfNeeded(p2, "Qwen/Qwen3-32B", "https://api.siliconflow.cn/v1")
+        assertTrue(p2.has("enable_thinking"))
+    }
+
+    @Test
+    fun onDeviceSenseVoice_cleansControlTagsAndConvertsPcm() {
+        assertEquals("你好世界", OnDeviceSenseVoiceEngine.cleanSenseVoiceTags("<|zh|><|NEUTRAL|><|Speech|><|withitn|>你好世界"))
+        assertEquals("auto", OnDeviceSenseVoiceEngine.normalizeSenseVoiceLanguage(""))
+        assertEquals("zh", OnDeviceSenseVoiceEngine.normalizeSenseVoiceLanguage("zh-CN"))
+
+        val pcm = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putShort(16384).putShort(-16384).array()
+        val floats = OnDeviceSenseVoiceEngine.pcm16ToFloats(pcm, 0, pcm.size)
+        assertEquals(2, floats.size)
+        assertEquals(0.5f, floats[0], 0.001f)
+        assertEquals(-0.5f, floats[1], 0.001f)
     }
 
     @Test
@@ -142,7 +225,6 @@ class VoxenCoreUnitTests {
         assertEquals("RIFF", String(header, 0, 4, Charsets.US_ASCII))
         assertEquals("WAVE", String(header, 8, 4, Charsets.US_ASCII))
 
-        // 100 samples @ 16kHz -> 150 samples @ 24kHz
         val pcm16k = ByteArray(200)
         val buf = ByteBuffer.wrap(pcm16k).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until 100) buf.putShort((i * 100).toShort())

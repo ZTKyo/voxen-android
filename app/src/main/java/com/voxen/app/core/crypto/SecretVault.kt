@@ -96,6 +96,7 @@ class SecretVault(context: Context) {
         private const val PREFS_NAME = "voxen_encrypted_secrets"
 
         const val KEY_ASR_API_KEY = "asr_api_key"
+        const val KEY_ASR_APP_ID = "asr_app_id"
         const val KEY_LLM_API_KEY = "llm_api_key"
     }
 }

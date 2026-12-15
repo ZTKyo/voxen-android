@@ -43,10 +43,15 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxen.app.VoxenApp
 import com.voxen.app.core.model.AppSettings
+import com.voxen.app.core.model.AsrProtocol
 import com.voxen.app.core.model.DictationRecord
+import com.voxen.app.core.model.RecordStatus
 import com.voxen.app.core.storage.SettingsRepository
+import com.voxen.app.engine.LocalModelState
+import com.voxen.app.engine.OnDeviceSenseVoiceEngine
 import com.voxen.app.service.FloatingAssistantService
 import com.voxen.app.ui.components.VoxenCard
 import com.voxen.app.ui.components.VoxenPrimaryPillButton
@@ -59,6 +64,7 @@ import com.voxen.app.ui.hyperos.PermissionHealth
 import com.voxen.app.ui.theme.VoxenPalette
 import com.voxen.app.ui.theme.VoxenWordmark
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun HomeScreen(
@@ -68,6 +74,7 @@ fun HomeScreen(
     todayChars: Int,
     recentRecords: List<DictationRecord>,
     settingsRepository: SettingsRepository,
+    localSenseVoiceEngine: OnDeviceSenseVoiceEngine,
     onRefreshPermissions: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onOpenOnboarding: () -> Unit,
@@ -75,6 +82,7 @@ fun HomeScreen(
     val context = LocalContext.current
     val palette = VoxenPalette.current
     val scope = rememberCoroutineScope()
+    val localState by localSenseVoiceEngine.state.collectAsStateWithLifecycle()
 
     var testBoxText by remember { mutableStateOf("") }
 
@@ -89,6 +97,16 @@ fun HomeScreen(
     val activeMode = settings.activeMode()
     val coreModes = settings.modes.take(3)
     val selectedCoreIdx = coreModes.indexOfFirst { it.id == activeMode.id }.coerceAtLeast(0)
+
+    // 计算最近 10 条成功记录的平均停说上屏耗时
+    val avgWaitMs = remember(recentRecords) {
+        val sample = recentRecords
+            .filter { it.status == RecordStatus.SUCCESS }
+            .take(10)
+            .map { if (it.totalWaitMs > 0) it.totalWaitMs else (it.asrLatencyMs + it.llmLatencyMs) }
+            .filter { it > 0L }
+        if (sample.isEmpty()) 0L else sample.average().toLong()
+    }
 
     Column(
         modifier = Modifier
@@ -131,8 +149,13 @@ fun HomeScreen(
                     text = if (serviceRunning) "悬浮助手运行中" else "悬浮助手未启动",
                     dotColor = if (serviceRunning) palette.successGreen else palette.inkMuted,
                 )
+                val statText = if (avgWaitMs > 0L) {
+                    "均速 ${"%.2f".format(Locale.US, avgWaitMs / 1000.0)}s · 今日 $todayChars 字"
+                } else {
+                    "今日 $todayChars 字"
+                }
                 Text(
-                    text = "今日 $todayChars 字",
+                    text = statText,
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.inkSecondary,
                 )
@@ -141,16 +164,16 @@ fun HomeScreen(
             Spacer(Modifier.height(16.dp))
 
             Text(
-                text = if (serviceRunning) "随时随地，点球即说" else "开启全局悬浮语音球",
+                text = if (serviceRunning) "轻点悬浮球，开口即落字" else "开启全局悬浮语音球",
                 style = MaterialTheme.typography.headlineMedium,
                 color = palette.inkPrimary,
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 text = if (serviceRunning) {
-                    "点击任意应用输入框时悬浮球将自动浮现；单击开始录音，再点一次结束并自动填入光标。"
+                    "点击任意输入框自动弹出，静置后优雅缩回 34dp 小球；单击柔光录音，再点即等大流光转圈并填入光标。"
                 } else {
-                    "独立于系统键盘运行，长按悬浮球可秒切忠实转写、轻度纠错与需求整理。"
+                    "独立于原键盘运行，支持本机离线 SenseVoice 毫秒识别与豆包/百炼真流式。"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.inkSecondary,
@@ -158,31 +181,26 @@ fun HomeScreen(
 
             Spacer(Modifier.height(18.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (serviceRunning) {
-                    VoxenSecondaryPillButton(
-                        text = "暂停悬浮球",
-                        onClick = { FloatingAssistantService.stop(context) },
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    VoxenPrimaryPillButton(
-                        text = "启动悬浮助手",
-                        onClick = {
-                            if (!health.overlayGranted) {
-                                HyperOsPermissionHelper.openOverlaySettings(context)
-                            } else if (!health.microphoneGranted) {
-                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            } else {
-                                FloatingAssistantService.start(context)
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            if (serviceRunning) {
+                VoxenSecondaryPillButton(
+                    text = "暂停悬浮球",
+                    onClick = { FloatingAssistantService.stop(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                VoxenPrimaryPillButton(
+                    text = "启动悬浮助手",
+                    onClick = {
+                        if (!health.overlayGranted) {
+                            HyperOsPermissionHelper.openOverlaySettings(context)
+                        } else if (!health.microphoneGranted) {
+                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            FloatingAssistantService.start(context)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             Spacer(Modifier.height(14.dp))
@@ -199,8 +217,13 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val asrLine = when (settings.asr.protocol) {
+                        AsrProtocol.LOCAL_SENSEVOICE_ONNX ->
+                            "识别 · 本机离线 SenseVoice（${if (localState is LocalModelState.Ready) "已就绪" else "待下载"}）"
+                        else -> "识别 · ${settings.asr.model.ifBlank { "未配置" }}（${settings.asr.protocol.badge}）"
+                    }
                     Text(
-                        text = "识别 · ${settings.asr.model.ifBlank { "未配置" }}（${settings.asr.protocol.badge}）",
+                        text = asrLine,
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkPrimary,
                         fontWeight = FontWeight.Medium,
@@ -208,9 +231,10 @@ fun HomeScreen(
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = if (settings.llm.enabled && settings.llm.isConfigured) {
-                            "处理 · ${settings.llm.model}"
+                            "处理 · ${settings.llm.effectiveModelFor(activeMode.id)}" +
+                                if (settings.llm.shortUtteranceFastBypassChars > 0) "（≤${settings.llm.shortUtteranceFastBypassChars}字直出）" else ""
                         } else {
-                            "处理 · 未启用大模型（直接输出识别原文）"
+                            "处理 · 极速直出（0ms 大模型等待）"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,
@@ -224,12 +248,14 @@ fun HomeScreen(
             }
         }
 
-        // 就绪体检卡（有缺失项时清晰提示并支持一键直达）
+        // 就绪体检卡
+        val localMissing = settings.asr.protocol == AsrProtocol.LOCAL_SENSEVOICE_ONNX && localState !is LocalModelState.Ready
         val missingChecklist = buildList {
             if (!health.microphoneGranted) add(CheckItem("麦克风权限未授予", "授权") { micLauncher.launch(Manifest.permission.RECORD_AUDIO) })
             if (!health.overlayGranted) add(CheckItem("悬浮窗权限未开启", "去开启") { HyperOsPermissionHelper.openOverlaySettings(context) })
             if (!health.accessibilityEnabled) add(CheckItem("无障碍服务未连接（无法自动感知输入框）", "去开启") { HyperOsPermissionHelper.openAccessibilitySettings(context) })
-            if (!settings.asr.isConfigured) add(CheckItem("尚未填写语音识别 API Key", "去配置") { onNavigateToSettings() })
+            if (localMissing) add(CheckItem("本机离线 SenseVoice 模型尚未下载", "去下载") { onNavigateToSettings() })
+            if (!localMissing && !settings.asr.isConfigured) add(CheckItem("尚未配置语音识别 API", "去配置") { onNavigateToSettings() })
         }
 
         if (missingChecklist.isNotEmpty()) {
@@ -276,7 +302,7 @@ fun HomeScreen(
         // 默认处理模式快选
         VoxenSectionTitle(
             title = "文字处理模式",
-            subtitle = "平时也可长按悬浮球随时切换模式",
+            subtitle = "平时也可长按悬浮球随时切换",
         )
         VoxenCard(contentPadding = PaddingValues(16.dp)) {
             VoxenSegmentedBar(
@@ -295,19 +321,19 @@ fun HomeScreen(
             )
         }
 
-        // 原地试说测试框：无需切换 App 即可当场唤出悬浮球跑通闭环
+        // 原地试说体验框
         VoxenSectionTitle(
-            title = "原地试说体验",
-            subtitle = "点击下方输入框，观察悬浮球自动浮现并测试语音填入",
+            title = "原地试说测速",
+            subtitle = "点此唤出悬浮球试说一句，说完即可在「记录」页查看 6 阶段耗时",
         )
         VoxenCard(contentPadding = PaddingValues(16.dp)) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 108.dp)
+                    .heightIn(min = 104.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(palette.canvas)
-                    .border(0.75.dp, palette.hairline, RoundedCornerShape(14.dp))
+                    .border(0.5.dp, palette.hairline, RoundedCornerShape(14.dp))
                     .padding(14.dp),
             ) {
                 if (testBoxText.isEmpty()) {
@@ -328,7 +354,7 @@ fun HomeScreen(
                     cursorBrush = SolidColor(palette.inkPrimary),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 80.dp)
+                        .heightIn(min = 76.dp)
                         .onFocusChanged { focusState ->
                             VoxenApp.setInAppTestBoxFocused(focusState.isFocused)
                         },
@@ -347,22 +373,6 @@ fun HomeScreen(
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
-            }
-        }
-
-        // 极简交互口诀速览
-        if (recentRecords.isEmpty()) {
-            VoxenCard(contentPadding = PaddingValues(16.dp)) {
-                Text("悬浮球交互速览", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "• 单击悬浮球：开始录音 / 再次单击结束并自动填入\n" +
-                        "• 长按悬浮球：秒切「忠实转写 / 轻度纠错 / 需求整理」或复制上一段\n" +
-                        "• 拖动悬浮球：自由调整位置并自动吸附到左右边缘\n" +
-                        "• 录音时点旁侧 ×：直接取消并丢弃本次录音",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
             }
         }
     }

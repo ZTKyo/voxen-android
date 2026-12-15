@@ -15,6 +15,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 data class ConnectionCheckResult(
     val ok: Boolean,
@@ -22,20 +23,45 @@ data class ConnectionCheckResult(
     val message: String,
 )
 
-/**
- * 语音识别（ASR）与大模型（LLM）独立连通性检测器。
- */
 object ConnectionTester {
 
-    suspend fun testAsr(config: AsrConfig): ConnectionCheckResult = withContext(Dispatchers.IO) {
-        if (!config.isConfigured) {
-            return@withContext ConnectionCheckResult(false, 0L, "请先填写语音识别地址、模型与 API Key")
-        }
+    suspend fun testAsr(
+        config: AsrConfig,
+        localEngine: OnDeviceSenseVoiceEngine? = null,
+    ): ConnectionCheckResult = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         when (config.protocol) {
+            AsrProtocol.LOCAL_SENSEVOICE_ONNX -> {
+                if (localEngine == null || !localEngine.isModelReady()) {
+                    ConnectionCheckResult(false, 0L, "离线模型尚未下载，请先点击上方一键下载")
+                } else {
+                    localEngine.warmUp(config.language)
+                    val elapsed = System.currentTimeMillis() - started
+                    ConnectionCheckResult(true, elapsed, "本地离线 SenseVoice 已就绪并完成热加载（${elapsed} ms）")
+                }
+            }
+            AsrProtocol.DOUBAO_STREAMING_WS -> {
+                if (!config.isConfigured) {
+                    ConnectionCheckResult(false, 0L, "请先填写豆包 App ID（X-Api-App-Key）与 Access Key")
+                } else {
+                    testDoubaoWs(config, started)
+                }
+            }
             AsrProtocol.DASHSCOPE_REALTIME_WS,
-            AsrProtocol.OPENAI_REALTIME_WS -> testRealtimeWs(config, started)
-            AsrProtocol.OPENAI_COMPAT_HTTP -> testHttpModelsOrAuth(config, started)
+            AsrProtocol.OPENAI_REALTIME_WS -> {
+                if (!config.isConfigured) {
+                    ConnectionCheckResult(false, 0L, "请先填写语音识别地址、模型与 API Key")
+                } else {
+                    testRealtimeWs(config, started)
+                }
+            }
+            AsrProtocol.OPENAI_COMPAT_HTTP -> {
+                if (!config.isConfigured) {
+                    ConnectionCheckResult(false, 0L, "请先填写语音识别地址、模型与 API Key")
+                } else {
+                    testHttpModelsOrAuth(config, started)
+                }
+            }
         }
     }
 
@@ -69,12 +95,49 @@ object ConnectionTester {
             val resp = HttpClients.awaitText(HttpClients.connectivity, req)
             val elapsed = System.currentTimeMillis() - started
             if (resp.isSuccessful) {
-                ConnectionCheckResult(true, elapsed, "大模型连接正常（${elapsed} ms）")
+                ConnectionCheckResult(true, elapsed, "大模型连接正常（往返 ${elapsed} ms）")
             } else {
                 ConnectionCheckResult(false, elapsed, HttpClients.friendlyError(ApiHttpException(resp.code, resp.body)))
             }
         }.getOrElse { e ->
             ConnectionCheckResult(false, System.currentTimeMillis() - started, HttpClients.friendlyError(e))
+        }
+    }
+
+    private suspend fun testDoubaoWs(config: AsrConfig, started: Long): ConnectionCheckResult {
+        val deferred = CompletableDeferred<ConnectionCheckResult>()
+        val url = config.baseUrl.trim().ifBlank { "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel" }
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("X-Api-App-Key", config.appId.trim())
+            .addHeader("X-Api-Access-Key", config.apiKey.trim())
+            .addHeader("X-Api-Resource-Id", config.model.trim().ifBlank { "volc.bigasr.sauc.duration" })
+            .addHeader("X-Api-Connect-Id", UUID.randomUUID().toString())
+            .build()
+
+        val ws = HttpClients.realtimeWs.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val elapsed = System.currentTimeMillis() - started
+                    deferred.complete(ConnectionCheckResult(true, elapsed, "豆包流式 WebSocket 鉴权握手成功（${elapsed} ms）"))
+                    webSocket.close(1000, "test_ok")
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val elapsed = System.currentTimeMillis() - started
+                    val err = if (response != null) ApiHttpException(response.code, response.message) else t
+                    if (!deferred.isCompleted) {
+                        deferred.complete(ConnectionCheckResult(false, elapsed, HttpClients.friendlyError(err)))
+                    }
+                }
+            },
+        )
+        return try {
+            withTimeout(10_000L) { deferred.await() }
+        } catch (_: Exception) {
+            ws.cancel()
+            ConnectionCheckResult(false, System.currentTimeMillis() - started, "豆包流式连接超时，请检查网络或鉴权信息")
         }
     }
 
@@ -128,12 +191,11 @@ object ConnectionTester {
             val resp = HttpClients.awaitText(HttpClients.connectivity, req)
             val elapsed = System.currentTimeMillis() - started
             when {
-                resp.isSuccessful -> ConnectionCheckResult(true, elapsed, "语音识别服务连接正常（${elapsed} ms）")
+                resp.isSuccessful -> ConnectionCheckResult(true, elapsed, "语音识别服务连接正常（往返 ${elapsed} ms）")
                 resp.code == 401 || resp.code == 403 ->
                     ConnectionCheckResult(false, elapsed, HttpClients.friendlyError(ApiHttpException(resp.code, resp.body)))
                 else ->
-                    // 部分私有/兼容代理不开放 /models，只要非 401/403 且能正常响应即提示端点可达
-                    ConnectionCheckResult(true, elapsed, "服务端可达（HTTP ${resp.code} · ${elapsed} ms），请试说验证模型名")
+                    ConnectionCheckResult(true, elapsed, "服务端可达（HTTP ${resp.code} · ${elapsed} ms）")
             }
         }.getOrElse { e ->
             ConnectionCheckResult(false, System.currentTimeMillis() - started, HttpClients.friendlyError(e))
