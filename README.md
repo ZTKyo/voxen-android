@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/ZTKyo/voxen-android/releases"><img src="https://img.shields.io/github/v/release/ZTKyo/voxen-android?style=flat-square&color=141418" alt="Release"/></a>
   <a href="https://github.com/ZTKyo/voxen-android/actions"><img src="https://img.shields.io/github/actions/workflow/status/ZTKyo/voxen-android/android-ci.yml?style=flat-square" alt="Android CI"/></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT"/></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0"/></a>
   <img src="https://img.shields.io/badge/Android-9%2B%20(API%2028–36)-3DDC84?style=flat-square" alt="Android 9+"/>
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%7C%20Jetpack%20Compose-7F52FF?style=flat-square" alt="Kotlin & Compose"/>
 </p>
@@ -148,4 +148,4 @@ app/src/main/java/com/voxen/app/
 
 ## 开源协议
 
-本项目基于 [MIT License](./LICENSE) 开源，欢迎提 Issue、PR 与二次定制。
+本项目基于 [MITNC-1.0（MIT + NO CLAUDE）](./LICENSE) 开源，欢迎提 Issue、PR 与二次定制。
